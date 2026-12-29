@@ -1,0 +1,8 @@
+# The toolchain every build uses: build.ps1, CI and the release
+# workflow. Raise it on purpose, in its own commit, after checking clippy's
+# new lints; rust-version in Cargo.toml stays the oldest that builds.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

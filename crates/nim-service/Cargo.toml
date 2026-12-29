@@ -1,0 +1,48 @@
+[package]
+name = "nim-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Profiling with Tracy (build.ps1 -Tracy).
+tracy = ["dep:tracing-tracy"]
+
+[[bin]]
+name = "nexus-instance-manager-service"
+path = "src/main.rs"
+
+[dependencies]
+nim-rdp.workspace = true
+nim-core.workspace = true
+# The diagnostic report's file inspection (PE structure, version, hash), without
+# its x86 decoder.
+nim-inspect.workspace = true
+nim-store.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+tracing-tracy = { workspace = true, optional = true }
+# Parts of files copied in a session, sent to the manager in JSON.
+base64 = "0.22"
+
+# Downloads launchers and checks Roblox sign-ins over HTTPS.
+ureq = { version = "3.5.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+# ring, as the RDP client uses: rustls' default (aws-lc-rs) needs CMake and NASM to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+nim-win.workspace = true
+nim-rdp-patch.workspace = true
+
+# The programs' icon and version details (build.rs).
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

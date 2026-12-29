@@ -1,0 +1,35 @@
+/target
+# Release zips from build.ps1 (installer\package.ps1).
+/dist/
+# Profiler recordings (samply, WPR): large, and not source.
+/profile*.json.gz
+*.etl
+
+# Coding agents' scratch output and local settings.
+/Claude outputs/
+/.claude/
+/.*.json
+
+# IDE and other coding agents' local files.
+/.idea/
+/.agents/
+/.codex/
+# Exported sessions of coding agents (JSON transcripts dropped in the root).
+/*-session*.json
+
+# Secrets and runtime data that must never be committed.
+.env
+.env.*
+*.pem
+*.pfx
+*.key
+*.log
+RobloxCookies.dat
+/service.toml
+/instances.toml
+/history.db*
+
+# Not part of this repository.
+/docs/
+/spikes/
+/tools/

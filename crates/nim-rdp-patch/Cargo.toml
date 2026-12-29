@@ -1,0 +1,18 @@
+[package]
+name = "nim-rdp-patch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+nim-core.workspace = true
+tracing.workspace = true
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+nim-win.workspace = true
+
+[lints]
+workspace = true

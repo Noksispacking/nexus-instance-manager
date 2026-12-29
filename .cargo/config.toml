@@ -1,0 +1,11 @@
+# Applies to every cargo command run inside this repository: from
+# build.ps1, CI and the release workflow.
+
+[target.x86_64-pc-windows-msvc]
+# x86-64-v3 (AVX, AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE, on top of v2's SSE4.2
+# and POPCNT) lets the compiler use those instructions everywhere. Binaries no
+# longer start on CPUs without AVX2 (Intel before Haswell, AMD before Excavator,
+# and Pentium/Celeron/Atom parts). A RUSTFLAGS variable would
+# replace this, so build.ps1 clears it; CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+# and --config add to it instead.
+rustflags = ["-C", "target-cpu=x86-64-v3"]

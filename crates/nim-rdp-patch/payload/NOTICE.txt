@@ -1,0 +1,10 @@
+TermWrap.dll  v0.7, built from https://github.com/llccd/TermWrap at 34029fc
+              MIT, Copyright (c) 2022 llccd and the other contributors
+Zydis.dll     https://github.com/zyantific/zydis (Zydis and Zycore)
+              MIT, Zydis: Copyright (c) 2014-2024 Florian Bernd, Joel Höner
+              Zycore: Copyright (c) 2018-2024 Florian Bernd, Joel Höner
+              The build path in its debug entry was blanked and its PE checksum
+              updated; the code is unchanged.
+
+The licence text is in THIRD_PARTY_NOTICES.txt in each release, and at the end of
+installer/third-party-notices.ps1.

@@ -1,0 +1,262 @@
+# Builds NIM for Windows, with its installer, and publishes a GitHub release.
+#
+# Release: bump `version` in the root Cargo.toml, commit, then push a matching tag:
+#     git tag v0.2.0
+#     git push origin v0.2.0
+# Only tags shaped like v0.2.0 or v0.2.0-beta.1 start it, and the tag must equal
+# "v" + the workspace version, or the run fails before building. A version with
+# a suffix (0.2.0-beta.1) is published as a pre-release.
+#
+# Running it by hand (Actions > Release > Run workflow) builds and tests the same way
+# and attaches the same files to the run as an artifact, without publishing a release.
+#
+# Three jobs: the build only reads the repository; try-installer
+# installs and uninstalls NIM on a clean machine; only the publish job, which runs no build code,
+# may write a release, and only once the installer worked.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# No RUSTFLAGS: it would replace .cargo/config.toml's target-cpu=x86-64-v3.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      name: ${{ steps.package.outputs.name }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Read the version
+        id: version
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'nim-service').version
+          if (-not $version) { throw 'cannot read the version of nim-service' }
+          if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "v$version") {
+            throw "tag ${{ github.ref_name }} does not match the workspace version $version (expected v$version)"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "Version $version"
+
+      - name: Formatting
+        run: |
+          cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        # Full debug info stays (the .pdb files ship in their own zip); the paths
+        # in the programs and symbols name no folder of the build machine. Added
+        # to .cargo/config.toml's flags, not in place of them.
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=nim",
+            "--remap-path-prefix=$cargoHome=cargo"
+          ) -join ' '
+          cargo build --release --locked -p nim-service -p nim-app -p nim-agent
+
+      - name: Package
+        id: package
+        # The same script build.ps1 uses, so local and published zips match.
+        # The installer is compiled by the Inno Setup 6 the runner image has.
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          ./installer/package.ps1 -Version $version -Installer
+          Get-Content dist/SHA256SUMS.txt
+          "name=nexus-instance-manager-$version-windows-x64" >> $env:GITHUB_OUTPUT
+
+      - name: Attach to the run
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            dist/Nexus-Setup.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  try-installer:
+    name: Try the installer
+    needs: build
+    runs-on: windows-latest
+    # It needs nothing from GitHub.
+    permissions: {}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: dist
+
+      - name: Install
+        run: |
+          $setup = (Resolve-Path 'dist/Nexus-Setup.exe').Path
+          $log = Join-Path $env:RUNNER_TEMP 'nim-setup.log'
+          $process = Start-Process -FilePath $setup -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`""
+          if (Test-Path $log) { Get-Content $log }
+          if ($process.ExitCode -ne 0) { throw "the installer ended with exit code $($process.ExitCode)" }
+
+      - name: Check what it installed
+        run: |
+          $folder = Join-Path $env:ProgramFiles 'nexus-instance-manager'
+          foreach ($file in 'nexus-instance-manager.exe', 'nexus-instance-manager-service.exe', 'nexus-instance-manager-setup.exe', 'nexus-instance-manager-agent.exe', 'THIRD_PARTY_NOTICES.txt') {
+            if (-not (Test-Path (Join-Path $folder $file))) { throw "$file is not in $folder" }
+          }
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Nexus Instance Manager.lnk")) {
+            throw 'the Start menu shortcut is missing'
+          }
+          $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NexusInstanceManager' -ErrorAction SilentlyContinue
+          if (-not $entry) { throw 'the Installed apps entry is missing' }
+          $uninstall = "`"$folder\nexus-instance-manager.exe`" --uninstall"
+          if ($entry.UninstallString -ne $uninstall) { throw "the Installed apps entry runs $($entry.UninstallString)" }
+          if ($entry.DisplayVersion -ne '${{ needs.build.outputs.version }}') { throw "the Installed apps entry says $($entry.DisplayVersion)" }
+          if ($entry.EstimatedSize -lt 1024) { throw "the Installed apps entry says $($entry.EstimatedSize) KB" }
+          # Still running a while later: a service that fails can reach Running first.
+          Start-Sleep -Seconds 10
+          $service = Get-Service NexusInstanceManager
+          if ($service.Status -ne 'Running') { throw "NexusInstanceManager is $($service.Status)" }
+          & (Join-Path $folder 'nexus-instance-manager-service.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'nexus-instance-manager-service.exe does not run' }
+
+      - name: Install over it
+        # An update: the service and its programs run while they are to be replaced.
+        run: |
+          $before = (Get-CimInstance Win32_Service -Filter "Name='NexusInstanceManager'").ProcessId
+          $setup = (Resolve-Path 'dist/Nexus-Setup.exe').Path
+          $log = Join-Path $env:RUNNER_TEMP 'nim-setup-again.log'
+          $process = Start-Process -FilePath $setup -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`""
+          if (Test-Path $log) { Get-Content $log }
+          if ($process.ExitCode -ne 0) { throw "the installer ended with exit code $($process.ExitCode)" }
+          Start-Sleep -Seconds 10
+          $service = Get-CimInstance Win32_Service -Filter "Name='NexusInstanceManager'"
+          if ($service.State -ne 'Running') { throw "NexusInstanceManager is $($service.State)" }
+          if ($service.ProcessId -eq $before) { throw 'the service was not restarted' }
+
+      - name: Update as the service does
+        # The updater runs the installer as SYSTEM, where nobody opened it: it is told
+        # which user the service allows.
+        run: |
+          $before = (Get-CimInstance Win32_Service -Filter "Name='NexusInstanceManager'").ProcessId
+          $setup = (Resolve-Path 'dist/Nexus-Setup.exe').Path
+          $log = Join-Path $env:RUNNER_TEMP 'nim-setup-update.log'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $action = New-ScheduledTaskAction -Execute $setup `
+            -Argument "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLOWEDUSER=$sid /LOG=`"$log`""
+          Register-ScheduledTask -TaskName 'nim-update' -Action $action -User 'SYSTEM' -RunLevel Highest | Out-Null
+          Start-ScheduledTask -TaskName 'nim-update'
+          $deadline = (Get-Date).AddMinutes(4)
+          do {
+            Start-Sleep -Seconds 2
+            if ((Get-Date) -ge $deadline) { throw 'the update did not end' }
+            # 267011: not run yet. 267009: running.
+            $result = (Get-ScheduledTaskInfo -TaskName 'nim-update').LastTaskResult
+          } while ($result -in 267011, 267009)
+          Unregister-ScheduledTask -TaskName 'nim-update' -Confirm:$false
+          if (Test-Path $log) { Get-Content $log }
+          if ($result -ne 0) { throw "the installer ended with exit code $result" }
+          Start-Sleep -Seconds 10
+          $service = Get-CimInstance Win32_Service -Filter "Name='NexusInstanceManager'"
+          if ($service.State -ne 'Running') { throw "NexusInstanceManager is $($service.State)" }
+          if ($service.ProcessId -eq $before) { throw 'the service was not restarted' }
+          $toml = Get-Content -Raw "$env:ProgramData\nexus-instance-manager\service.toml"
+          if (-not $toml.Contains($sid)) { throw 'the service allows another user' }
+
+      - name: Service log
+        if: always()
+        run: Get-ChildItem "$env:ProgramData\nexus-instance-manager\logs\*.log" -ErrorAction SilentlyContinue | Get-Content
+
+      - name: Uninstall
+        # The same uninstall as from Installed apps, without its questions.
+        run: |
+          $folder = Join-Path $env:ProgramFiles 'nexus-instance-manager'
+          'yes' | & (Join-Path $folder 'nexus-instance-manager-service.exe') uninstall --all
+          if ($LASTEXITCODE -ne 0) { throw "the uninstall ended with exit code $LASTEXITCODE" }
+          if (Get-Service NexusInstanceManager -ErrorAction SilentlyContinue) { throw 'NexusInstanceManager is still registered' }
+          foreach ($left in $folder,
+            "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Nexus Instance Manager.lnk",
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NexusInstanceManager') {
+            if (Test-Path $left) { throw "$left is still there" }
+          }
+
+  publish:
+    name: Publish the release
+    needs: [build, try-installer]
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $name = '${{ needs.build.outputs.name }}'
+          $arguments = @(
+            'release', 'create', '${{ github.ref_name }}',
+            'dist/Nexus-Setup.exe',
+            "dist/$name.zip", "dist/$name-pdb.zip", 'dist/SHA256SUMS.txt',
+            '--title', "Nexus Instance Manager ${{ needs.build.outputs.version }}",
+            '--generate-notes',
+            '--verify-tag'
+          )
+          if ('${{ needs.build.outputs.prerelease }}' -eq 'true') { $arguments += '--prerelease' }
+          gh @arguments
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }

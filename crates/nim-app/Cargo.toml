@@ -1,0 +1,57 @@
+[package]
+name = "nim-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Profiling with Tracy (build.ps1 -Tracy).
+tracy = ["dep:tracing-tracy"]
+
+[[bin]]
+name = "nexus-instance-manager"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+nim-core.workspace = true
+# The frame bus; its Win32 parts only on Windows.
+nim-win = { workspace = true, features = ["gpu"] }
+# The manager's window, as the owner of the setup wizard's UAC prompt.
+raw-window-handle = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
+# The exported diagnostics.
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# The Roblox sign-in page in the Add instance window: WebView2, as a child of the
+# manager's window.
+[target.'cfg(windows)'.dependencies]
+# The clipboard shared with the open instance (the version egui-winit uses).
+arboard = { version = "3.6", default-features = false }
+# Parts of files copied in an instance come from the service as base64.
+base64 = "0.22"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+# The window of the browser signed in to an instance's Roblox account (its own
+# process, no graphics device); the same winit eframe uses.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+# Its sign-in cookie, set for all of `.roblox.com` (the versions wry uses).
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+
+[dev-dependencies]
+# Checks the live view's shader at test time, with the same compiler wgpu uses.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+
+# The programs' icon and version details (build.rs).
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true

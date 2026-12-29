@@ -1,0 +1,39 @@
+[package]
+name = "nim-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+nim-core.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+bytes = "1"
+ironrdp-blocking = "0.12.0"
+ironrdp-cliprdr = "0.9.1"
+ironrdp-connector = "0.12.0"
+ironrdp-core = "0.3.1"
+ironrdp-dvc = "0.10.0"
+# Exact: these three are the patched copies in vendor/ ([patch.crates-io] in the
+# root Cargo.toml). A looser requirement lets a lock refresh pick a newer release
+# from crates.io instead, dropping the patches with only a warning.
+ironrdp-egfx = "=0.5.0"
+ironrdp-graphics = "=0.11.0"
+ironrdp-input = "0.9.0"
+ironrdp-pdu = "0.11.0"
+ironrdp-session = "=0.13.0"
+ironrdp-svc = "0.10.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+socket2 = "0.6.5"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+
+# WSAPoll, to wait on the session socket without receive timeouts; CancelIoEx,
+# to end a blocked handshake read when the connection is stopped.
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO"]
+
+[lints]
+workspace = true

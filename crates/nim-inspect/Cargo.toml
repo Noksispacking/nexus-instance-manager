@@ -1,0 +1,31 @@
+[package]
+name = "nim-inspect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only inspection of PE files and x86 code bytes, for NIM's diagnostics."
+
+[features]
+default = ["decode"]
+# x86 instruction decoding (iced-x86). Off for programs that only need PE facts.
+decode = ["dep:iced-x86"]
+
+[dependencies]
+# The diagnostic report's types, for `summary`.
+nim-core.workspace = true
+# PE parsing only: no writing, no other formats, no compression.
+object = { version = "0.41.1", default-features = false, features = ["read_core", "pe", "std"] }
+serde.workspace = true
+# The version nim-service already uses.
+sha2 = "0.10"
+thiserror.workspace = true
+# Pure Rust, so no C compiler or CMake: the decoder, Intel-syntax text and
+# instruction info (flow control).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

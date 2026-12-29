@@ -1,0 +1,86 @@
+[package]
+name = "nim-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Frame bus reads straight into wgpu's upload memory (`Changes::copy_to`); the manager
+# turns it on.
+# And opens the service's GPU textures on the manager's Direct3D 12 device
+# (`gpu_import`).
+gpu = ["dep:wgpu-types", "dep:wgpu", "dep:windows-wgpu"]
+
+[dependencies]
+nim-core.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# Only for its `WriteOnly` view of upload memory; the version wgpu 30 (eframe) uses.
+wgpu-types = { version = "30.0.2", optional = true }
+# For `gpu_import`: the manager's wgpu (eframe's version) and its Direct3D 12 layer.
+wgpu = { version = "30.0.2", optional = true, default-features = false, features = ["dx12"] }
+
+# For `gpu_import`: the Direct3D 12 types wgpu-hal 30 takes and gives, from the
+# `windows` version it uses (the rest of this crate is on a newer one).
+[target.'cfg(windows)'.dependencies.windows-wgpu]
+package = "windows"
+version = "0.62.2"
+optional = true
+features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"]
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Wdk_Graphics_Direct3D",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Restore",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# The workspace denies `unsafe_code`; lib.rs allows it for this one crate.
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "nim-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nexus-instance-manager-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexus-instance-manager-setup"
+path = "src/bin/nexus-instance-manager-setup.rs"
+
+[dependencies]
+nim-core.workspace = true
+# nexus-instance-manager-setup: Roblox's saved sign-in is JSON with the sealed data in base64.
+base64 = "0.22"
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+nim-win.workspace = true
+
+# The programs' icon and version details (build.rs).
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true
