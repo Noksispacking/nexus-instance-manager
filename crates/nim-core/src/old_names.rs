@@ -1,4 +1,4 @@
-//! What NIM's names on a PC were up to version 0.2.0-beta.1. They are used only to
+//! What NIM's names on a PC were before its first public release. They are used only to
 //! recognise an installation of such a version, so that `nexus-instance-manager-service
 //! install` can take it over and `uninstall` can remove what is left of it. Nothing
 //! new is made under these names, and nothing else in the source uses them.

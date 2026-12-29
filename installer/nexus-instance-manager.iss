@@ -30,7 +30,7 @@
 #ifndef OutputName
   #define OutputName "Nexus-Setup"
 #endif
-; A version resource holds numbers only: 0.2.0-beta.1 becomes 0.2.0.
+; A version resource holds numbers only: 0.1.0-beta.1 becomes 0.1.0.
 #define NumericVersion Pos("-", AppVersion) > 0 ? Copy(AppVersion, 1, Pos("-", AppVersion) - 1) : AppVersion
 
 #define AppKey "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NexusInstanceManager"
@@ -470,7 +470,7 @@ begin
     RestartService;
 end;
 
-// Whether some version of NIM is installed. OldServiceName: one up to 0.2.0-beta.1.
+// Whether some version of NIM is installed. OldServiceName: one from before the first public release.
 function IsInstalled: Boolean;
 begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName) or

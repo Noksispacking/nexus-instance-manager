@@ -1,11 +1,11 @@
 # Builds NIM for Windows, with its installer, and publishes a GitHub release.
 #
 # Release: bump `version` in the root Cargo.toml, commit, then push a matching tag:
-#     git tag v0.2.0
-#     git push origin v0.2.0
-# Only tags shaped like v0.2.0 or v0.2.0-beta.1 start it, and the tag must equal
+#     git tag v0.1.0
+#     git push origin v0.1.0
+# Only tags shaped like v0.1.0 or v0.1.0-beta.1 start it, and the tag must equal
 # "v" + the workspace version, or the run fails before building. A version with
-# a suffix (0.2.0-beta.1) is published as a pre-release.
+# a suffix (0.1.0-beta.1) is published as a pre-release.
 #
 # Running it by hand (Actions > Release > Run workflow) builds and tests the same way
 # and attaches the same files to the run as an artifact, without publishing a release.
