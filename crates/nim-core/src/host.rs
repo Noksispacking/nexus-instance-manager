@@ -194,6 +194,40 @@ pub struct RdpPatchInfo {
     pub given_up: bool,
     /// The last install, repair or removal, when one was made.
     pub last: Option<PatchAttempt>,
+    /// The DLL of another program's Remote Desktop wrapper, when Remote Desktop
+    /// Services is set to load that. NIM replaces it only when the person says so.
+    pub wrapper: Option<String>,
+}
+
+/// How the service's install begins its error when it stopped for want of a System
+/// Restore point: the setup wizard then lets the person go on without one.
+pub const NO_RESTORE_POINT: &str =
+    "Nothing was installed yet, because there is no System Restore point";
+
+/// How the person turns System Protection on.
+pub const TURN_PROTECTION_ON: &str = "Search Start for \"Create a restore point\" and open it. \
+    Select the Windows drive, choose Configure, then Turn on system protection, and OK";
+
+/// Which program's Remote Desktop wrapper `dll` is, for a message.
+pub fn wrapper_name(dll: &str) -> &'static str {
+    let dll = dll.to_ascii_lowercase();
+    if dll.contains("rdpwrapkit") {
+        "RDPWrapKit"
+    } else if dll.contains("rdpwrap") || dll.contains("rdp wrapper") {
+        "RDP Wrapper"
+    } else {
+        "Another Remote Desktop wrapper"
+    }
+}
+
+/// What the person has to do before NIM's patch takes the place of the wrapper `dll`.
+pub fn wrapper_warning(dll: &str) -> String {
+    format!(
+        "{} is in use on this PC ({dll}). It changes Remote Desktop in the same way as NIM, \
+         and the two cannot run together. Close all Remote Desktop sessions and close or \
+         uninstall the wrapper, then choose Replace it: NIM's own patch takes over.",
+        wrapper_name(dll)
+    )
 }
 
 /// An account or group, as Windows names it.
@@ -493,6 +527,13 @@ fn concurrent_sessions(facts: &HostFacts) -> HostCheck {
             "NIM's Remote Desktop patch (TermWrap) is turned off, so instances cannot run. \
              Turn it on in This PC > Checks."
                 .to_string(),
+            false,
+        )
+    } else if let Some(dll) = &patch.wrapper {
+        // Not by itself: sessions may be open through it.
+        (
+            CheckLevel::Problem,
+            format!("{}{last}", wrapper_warning(dll)),
             false,
         )
     } else if patch.given_up {
@@ -1045,12 +1086,12 @@ mod tests {
         // installed yet is a fixable problem, and says so.
         facts.rdp_patch.ours = false;
         facts.rdp_patch.loaded = false;
-        facts.service_dll = Some(r"C:\Program Files\RDP Wrapper\rdpwrap.dll".into());
+        facts.service_dll = Some(r"C:\Windows\System32\termsrv.dll".into());
         facts.rdp_patch.service_dll = facts.service_dll.clone();
         let check = find(&evaluate(&facts), CONCURRENT_SESSIONS).clone();
         assert_eq!(check.level, CheckLevel::Problem);
         assert!(check.fixable);
-        assert!(check.detail.contains("rdpwrap.dll"));
+        assert!(check.detail.contains("termsrv.dll"));
         assert!(check.detail.contains("not installed"));
 
         facts.rdp_patch.ours = true;
@@ -1091,6 +1132,32 @@ mod tests {
         facts.rdp_patch.needs_patch = false;
         let check = find(&evaluate(&facts), CONCURRENT_SESSIONS).clone();
         assert_eq!(check.level, CheckLevel::Ok);
+    }
+
+    #[test]
+    fn another_wrapper_is_left_for_the_person_to_replace() {
+        let mut facts = healthy();
+        facts.rdp_patch.ours = false;
+        facts.rdp_patch.loaded = false;
+        for (dll, name) in [
+            (r"C:\Program Files\RDPWrapKit\TermWrap.dll", "RDPWrapKit"),
+            (r"C:\Program Files\RDP Wrapper\rdpwrap.dll", "RDP Wrapper"),
+            (r"D:\other\TermWrap.dll", "Another Remote Desktop wrapper"),
+        ] {
+            facts.service_dll = Some(dll.into());
+            facts.rdp_patch.service_dll = facts.service_dll.clone();
+            facts.rdp_patch.wrapper = facts.service_dll.clone();
+            let check = find(&evaluate(&facts), CONCURRENT_SESSIONS).clone();
+            assert_eq!(check.level, CheckLevel::Problem);
+            assert!(!check.fixable, "the service must not replace it by itself");
+            assert!(check.detail.starts_with(name), "{}", check.detail);
+            assert!(check.detail.contains(dll));
+            assert!(check.detail.contains("Close all Remote Desktop sessions"));
+        }
+        // Turned off, there is nothing to replace it with.
+        facts.rdp_patch.off = true;
+        let check = find(&evaluate(&facts), CONCURRENT_SESSIONS).clone();
+        assert_eq!(check.level, CheckLevel::Advice);
     }
 
     #[test]

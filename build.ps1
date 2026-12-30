@@ -13,11 +13,11 @@
     Each build is also packed into dist\nexus-instance-manager-<version>-windows-x64-local.zip, with its
     symbols in ...-local-pdb.zip (installer\package.ps1, the same zips the Release workflow
     publishes; "-local" marks a build of this checkout, not a release).
-    With Inno Setup 6 (winget install JRSoftware.InnoSetup), each build also makes the
+    With Inno Setup 7 (winget install JRSoftware.InnoSetup.7), each build also makes the
     installer, dist\Nexus-Setup.exe: one file with every program in target\release.
 .PARAMETER NoInstall
     Only make the files in dist: install nothing, ask for no administrator rights and
-    don't open the manager. Fails without Inno Setup 6.
+    don't open the manager. Fails without Inno Setup 7.
 .PARAMETER NoApp
     Don't open the manager afterwards.
 .PARAMETER Test
@@ -137,7 +137,7 @@ try {
     if ($NoInstall -and ($Tracy -or $Graphics)) { throw '-NoInstall cannot be used with -Tracy or -Graphics' }
     $innoSetup = & (Join-Path $Root 'installer\find-inno-setup.ps1')
     if ($NoInstall -and -not $innoSetup) {
-        throw 'Inno Setup 6 is not installed: winget install JRSoftware.InnoSetup'
+        throw 'Inno Setup 7 is not installed: winget install JRSoftware.InnoSetup.7'
     }
 
     # A global CC or CXX such as MinGW gcc/g++ breaks the C and C++ dependencies on the
@@ -179,7 +179,7 @@ try {
             Write-Host "Installer: $setup" -ForegroundColor Green
         }
         else {
-            Write-Host 'Nexus-Setup.exe was not made: it needs Inno Setup 6. Run "winget install JRSoftware.InnoSetup", then build again.' -ForegroundColor Yellow
+            Write-Host 'Nexus-Setup.exe was not made: it needs Inno Setup 7. Run "winget install JRSoftware.InnoSetup.7", then build again.' -ForegroundColor Yellow
         }
     }
     if ($NoInstall) { exit 0 }

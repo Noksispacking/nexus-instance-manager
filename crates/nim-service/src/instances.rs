@@ -54,7 +54,7 @@ use nim_core::tuning::windows_fingerprint;
 use nim_core::view::Resolution;
 use nim_rdp::LinkError;
 use nim_rdp::gate::{Limits, SignInQueue};
-use nim_rdp::supervisor::{LinkState, Observer, Supervisor, TargetSource};
+use nim_rdp::supervisor::{LinkState, Observer, SessionLook, SessionUse, Supervisor, TargetSource};
 use nim_rdp::{Link, LinkMeter, Target};
 use nim_store::{InstanceConfig, Instances};
 use nim_win::secrets::{self, Zeroizing};
@@ -159,6 +159,28 @@ fn sign_in_queue(platform: Arc<dyn Platform>) -> SignInQueue {
     SignInQueue::new(Box::new(signed_in), Limits::default())
 }
 
+/// Who has `name`'s session, of the PC's `sessions`.
+fn session_use(name: &str, sessions: &[sessions::Session]) -> SessionUse {
+    let mine = || {
+        sessions
+            .iter()
+            .filter(|s| instance_from_account(&s.user).as_deref() == Some(name))
+    };
+    if mine().any(|s| s.state == "Active") {
+        SessionUse::InUse
+    } else if mine().any(|s| s.state == "Disconnected") {
+        SessionUse::Free
+    } else {
+        SessionUse::Gone
+    }
+}
+
+/// Looks at instances' sessions for the supervisor. Runs on the connections'
+/// threads, so it does not lock the instance list.
+fn session_look(platform: Arc<dyn Platform>) -> SessionLook {
+    Arc::new(move |name| Some(session_use(name, &platform.sessions().ok()?)))
+}
+
 /// Marks an instance busy until dropped (see `InstanceManager::claim`).
 struct Claim<'a> {
     busy: &'a Mutex<HashMap<String, InstanceActivity>>,
@@ -241,7 +263,8 @@ impl InstanceManager {
             instances: Mutex::new(instances),
             supervisor: Supervisor::new(link)
                 .with_observer(observer)
-                .with_gate(Arc::new(sign_in_queue(platform.clone()))),
+                .with_gate(Arc::new(sign_in_queue(platform.clone())))
+                .with_session_look(session_look(platform.clone())),
             recorder,
             frames,
             inputs,
@@ -733,7 +756,7 @@ impl InstanceManager {
         if let Err(e) = self.platform.allow_remote_desktop(account) {
             warn!(
                 instance = name,
-                "cannot add the account to Remote Desktop Users: {e}"
+                "cannot let the account use Remote Desktop: {e}"
             );
         }
         if let Err(e) = self.platform.grant_remote_logon(account) {
@@ -807,13 +830,7 @@ impl InstanceManager {
     /// Changes `name`'s screen size. A running instance reconnects at the new size;
     /// its session, and everything in it, carries on.
     pub fn set_resolution(&self, name: &str, resolution: Resolution) -> Result<(), BoxError> {
-        if !resolution.is_standard() {
-            return Err(format!(
-                "{} is not one of the offered resolutions",
-                resolution.label()
-            )
-            .into());
-        }
+        resolution.check()?;
         let mut instances = self.lock();
         let mut updated = instances.clone();
         let instance = updated
@@ -1188,6 +1205,8 @@ impl InstanceManager {
                                         NIM no longer does: remove it and add it again"
                                     .into(),
                             }
+                        } else if i.roblox_skipped {
+                            SetupState::Skipped
                         } else if i.roblox_installed
                             && (i.roblox_signed_in || i.roblox_user.is_none())
                         {
@@ -1224,7 +1243,7 @@ impl InstanceManager {
             .lock()
             .instances
             .iter()
-            .filter(|i| i.running)
+            .filter(|i| i.running && !i.roblox_skipped)
             .filter_map(|i| {
                 let launcher = i.launcher.clone()?;
                 // Added to sign in inside it (protocols 28 to 31): shown as failed.
@@ -1332,8 +1351,34 @@ impl InstanceManager {
         Ok((cookie, user))
     }
 
-    /// Sets Roblox up again: installs the launcher and writes the sign-in anew.
-    pub fn retry_setup(&self, name: &str) -> Result<(), BoxError> {
+    /// Leaves Roblox out of `name` after its installer failed: nothing is installed
+    /// there, on later starts either, until [`Self::retry_setup`].
+    pub fn skip_setup(&self, name: &str) -> Result<(), BoxError> {
+        // Between setup runs only: one that ends now would mark it installed.
+        if self.roblox.state(name).is_some_and(|s| s.busy()) {
+            return Err(format!("{name}'s setup is running").into());
+        }
+        {
+            let mut instances = self.lock();
+            let mut updated = instances.clone();
+            let instance = updated
+                .find_mut(name)
+                .ok_or_else(|| format!("there is no instance named {name}"))?;
+            if instance.launcher.is_none() || instance.roblox_installed {
+                return Err(format!("{name} has no Roblox setup to skip").into());
+            }
+            instance.roblox_skipped = true;
+            updated.save(&self.config_path)?;
+            *instances = updated;
+        }
+        self.roblox.clear_state(name);
+        info!(instance = name, "Roblox left out by the person");
+        Ok(())
+    }
+
+    /// Sets Roblox up again: installs the launcher (`launcher` instead of its own from
+    /// now on, when given) and writes the sign-in anew.
+    pub fn retry_setup(&self, name: &str, launcher: Option<&str>) -> Result<(), BoxError> {
         let instance = self
             .lock()
             .find(name)
@@ -1348,13 +1393,22 @@ impl InstanceManager {
         if self.roblox.state(name).is_some_and(|s| s.busy()) {
             return Err(format!("{name}'s setup is already running").into());
         }
+        if let Some(launcher) = launcher
+            && self.roblox.launcher(launcher).is_none()
+        {
+            return Err(format!("there is no launcher {launcher} in service.toml").into());
+        }
         {
             let mut instances = self.lock();
             let mut updated = instances.clone();
             if let Some(instance) = updated.find_mut(name) {
                 instance.roblox_installed = false;
                 instance.roblox_signed_in = false;
+                instance.roblox_skipped = false;
                 instance.roblox_tuned = 0;
+                if let Some(launcher) = launcher {
+                    instance.launcher = Some(launcher.to_owned());
+                }
             }
             updated.save(&self.config_path)?;
             *instances = updated;
@@ -1543,10 +1597,8 @@ impl InstanceManager {
     ) -> Result<Option<String>, BoxError> {
         validate_name(name)?;
         let password = new_password(password)?;
-        if let Some(resolution) = resolution
-            && !resolution.is_standard()
-        {
-            return Err(format!("{} is not an offered resolution", resolution.label()).into());
+        if let Some(resolution) = resolution {
+            resolution.check()?;
         }
         if self.lock().find(name).is_some() {
             return Err(format!("an instance named {name} already exists").into());
@@ -1617,6 +1669,7 @@ impl InstanceManager {
                     .map(|user| user.id),
                 roblox_installed: false,
                 roblox_signed_in: false,
+                roblox_skipped: false,
                 roblox_sign_in: false,
                 windows_tuned: 0,
                 roblox_tuned: 0,
@@ -1635,6 +1688,9 @@ impl InstanceManager {
             let _ = fs::remove_file(self.secret_path(name));
             self.keys.forget(&crate::keys::instance(name));
             let _ = self.platform.show_on_sign_in(&account);
+            if let Some(sid) = self.platform.account_sid(&account) {
+                let _ = self.platform.forget_remote_desktop(&sid);
+            }
             let _ = self.platform.delete_account(&account);
             return Err(e);
         }
@@ -1698,6 +1754,9 @@ impl InstanceManager {
         let mut warning = None;
         if let Some(sid) = &sid {
             self.platform.forget_profile(sid);
+            if let Err(e) = self.platform.forget_remote_desktop(sid) {
+                warn!(instance = name, "Remote Desktop access not taken back: {e}");
+            }
         }
         self.windows_tries
             .lock()
@@ -1775,3 +1834,6 @@ pub(crate) fn delete_profile_with_retry(platform: &dyn Platform, sid: &str) -> R
 #[cfg(test)]
 #[path = "instances_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "windows_home_tests.rs"]
+mod windows_home_tests;

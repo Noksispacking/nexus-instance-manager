@@ -21,6 +21,9 @@ const RUNS: usize = 3;
 /// Of a longer run's log, the start (what the PC and its decoder are) and the end.
 const RUN_START: u64 = 1024 * 1024;
 const RUN_END: u64 = 7 * 1024 * 1024;
+/// Of its middle, only the lines that tell what went wrong (`tells`), the newest up to
+/// this much.
+const RUN_MIDDLE: usize = 4 * 1024 * 1024;
 
 const ABOUT: &str = "\
 Diagnostics of Nexus Instance Manager, made with Activity > Export diagnostics.
@@ -261,12 +264,51 @@ fn redacted(parts: Parts, mut redactor: Redactor) -> Vec<(String, String)> {
 }
 
 /// A run's log, put together from the files it rolled over into, oldest first;
-/// of a long one the start and the end.
+/// of a long one the start, the end, and what went wrong in between.
 fn read_run(path: &Path) -> Result<String, String> {
-    read_parts(path, RUN_START, RUN_END).map_err(|e| e.to_string())
+    read_parts(path, RUN_START, RUN_END, RUN_MIDDLE).map_err(|e| e.to_string())
 }
 
-fn read_parts(path: &Path, start: u64, end: u64) -> std::io::Result<String> {
+/// Whether a log line belongs in the zip wherever it is: warnings, errors, and what
+/// happened to connections, instances and Remote Desktop Services.
+fn tells(line: &str) -> bool {
+    // `<time>  LEVEL target: message`; a line of several goes by its first.
+    let mut words = line.split_whitespace().skip(1);
+    match words.next() {
+        Some("WARN" | "ERROR") => true,
+        Some("INFO") => words.next().is_some_and(|target| {
+            [
+                "nim_rdp::supervisor:",
+                "nim_rdp_patch::imp:",
+                "nexus_instance_manager_service::host:",
+                "nexus_instance_manager_service::instances:",
+                "nexus_instance_manager_service::recovery:",
+            ]
+            .contains(&target)
+        }),
+        _ => false,
+    }
+}
+
+/// The newest of `text`'s lines that `tells` picks, `most` bytes at most, and whether
+/// there were more.
+fn telling_lines(text: &str, most: usize) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut size = 0;
+    let mut more = false;
+    for line in text.split_inclusive('\n').rev().filter(|line| tells(line)) {
+        if size + line.len() > most {
+            more = true;
+            break;
+        }
+        size += line.len();
+        kept.push(line);
+    }
+    kept.reverse();
+    (kept.concat(), more)
+}
+
+fn read_parts(path: &Path, start: u64, end: u64, middle: usize) -> std::io::Result<String> {
     let mut files = Vec::new();
     for n in (1..LOG_FILES).rev() {
         let mut older = path.as_os_str().to_owned();
@@ -285,11 +327,26 @@ fn read_parts(path: &Path, start: u64, end: u64) -> std::io::Result<String> {
         return Ok(lossy(&read_range(&mut files, &sizes, 0, total)?));
     }
     // Whole lines only: half of one could hide what has to be taken out.
-    let first = lossy(&read_range(&mut files, &sizes, 0, start)?);
-    let last = lossy(&read_range(&mut files, &sizes, total - end, total)?);
-    let first = first.rfind('\n').map_or("", |at| &first[..=at]);
-    let last = last.find('\n').map_or("", |at| &last[at + 1..]);
-    Ok(format!("{first}[... the middle is left out ...]\n{last}"))
+    let text = lossy(&read_range(&mut files, &sizes, 0, total)?);
+    let (start, end) = (start as usize, end as usize);
+    let first = text[..text.floor_char_boundary(start)]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    let end = text
+        .ceil_char_boundary(text.len().saturating_sub(end))
+        .max(first);
+    let last = text[end..].find('\n').map_or(text.len(), |at| end + at + 1);
+    let (telling, more) = telling_lines(&text[first..last], middle);
+    let and_older = if more { ", the newest of them" } else { "" };
+    let note = if telling.is_empty() {
+        "[... the middle is left out ...]\n".to_owned()
+    } else {
+        format!(
+            "[... of the middle, only warnings, errors and connection events{and_older} ...]\n\
+             {telling}[... from here on, everything again ...]\n"
+        )
+    };
+    Ok(format!("{}{note}{}", &text[..first], &text[last..]))
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -483,14 +540,45 @@ mod tests {
         std::fs::write(dir.join("nim-service-x.log.1"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(&path, "four\nfive\nsix\n").unwrap();
         assert_eq!(
-            read_parts(&path, 100, 100).unwrap(),
+            read_parts(&path, 100, 100, 100).unwrap(),
             "one\ntwo\nthree\nfour\nfive\nsix\n"
         );
         assert_eq!(
-            read_parts(&path, 6, 7).unwrap(),
+            read_parts(&path, 6, 7, 100).unwrap(),
             "one\n[... the middle is left out ...]\nsix\n"
         );
-        assert!(read_parts(&dir.join("none.log"), 6, 7).is_err());
+        assert!(read_parts(&dir.join("none.log"), 6, 7, 100).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_middle_keeps_what_went_wrong() {
+        let warn = "2026-12-30T15:42:51Z  WARN nim_rdp::supervisor: connection lost\n";
+        let connected = "2026-12-30T15:42:58Z  INFO nim_rdp::supervisor: connected\n";
+        let noise = "2026-12-30T15:42:59Z  INFO nim_rdp::ironrdp_link: compositor WARN\n";
+        let dir = std::env::temp_dir().join(format!("nim-export-middle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nim-service-x.log");
+        std::fs::write(
+            &path,
+            format!("one\n{noise}{warn}{noise}{connected}{noise}six\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_parts(&path, 6, 7, 1000).unwrap(),
+            format!(
+                "one\n[... of the middle, only warnings, errors and connection events ...]\n\
+                 {warn}{connected}[... from here on, everything again ...]\nsix\n"
+            )
+        );
+        // Too many: the newest stay.
+        assert_eq!(
+            read_parts(&path, 6, 7, connected.len()).unwrap(),
+            format!(
+                "one\n[... of the middle, only warnings, errors and connection events, the \
+                 newest of them ...]\n{connected}[... from here on, everything again ...]\nsix\n"
+            )
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -4,7 +4,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Stroke, StrokeKind
 
 use crate::kit::{self, Icon, Tone};
 use crate::status;
-use crate::{Shown, UV, gpu, order, pixel_rect, theme};
+use crate::{Shown, UV, gpu, order, pixel_rect, preview_size, theme};
 use nim_core::protocol::{InstanceStatus, LinkStatus};
 
 /// Height of a live preview's caption, under its picture.
@@ -130,7 +130,19 @@ impl PreviewCard<'_> {
         );
         // Previews are made at the cell's size, so this fills it 1:1; one made for
         // another size is stretched until the next.
-        let area = pixel_rect(preview, (preview.size() * ppp).round(), ppp);
+        // A screen of an unusual shape leaves some of the cell free.
+        let cell = (preview.size() * ppp).round();
+        let screen = match self.gpu {
+            Some(gpu) => gpu
+                .shown(self.name)
+                .map(|f| vec2(f.width as f32, f.height as f32)),
+            None => self.picture.map(|p| p.screen),
+        };
+        let area = pixel_rect(
+            preview,
+            screen.map_or(cell, |screen| preview_size(screen, cell)),
+            ppp,
+        );
         let texture = self.picture.and_then(|shown| {
             if self.hidden {
                 shown.blurred.as_ref()

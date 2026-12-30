@@ -1,10 +1,15 @@
 <#
 .SYNOPSIS
-    Prints the path of Inno Setup 6's compiler, ISCC.exe, or nothing if it is not installed.
+    Prints the path of Inno Setup 7's compiler, ISCC.exe, or nothing if it is not installed.
 #>
-$command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+# Inno Setup 6 may be installed too, and be the one on the PATH. Its editor is Compil32.exe,
+# not ISIDE.exe; ISCC.exe itself names no version.
+$command = Get-Command ISCC.exe -All -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path -LiteralPath (Join-Path (Split-Path $_.Source) 'ISIDE.exe') } |
+    Select-Object -First 1
 if ($command) { return $command.Source }
-foreach ($folder in ${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs')) {
-    $path = Join-Path $folder 'Inno Setup 6\ISCC.exe'
-    if (Test-Path -LiteralPath $path) { return $path }
+# Installed for one user only, its 32-bit edition has a folder of its own.
+foreach ($path in "$env:ProgramFiles\Inno Setup 7", "${env:ProgramFiles(x86)}\Inno Setup 7",
+    "$env:LOCALAPPDATA\Programs\Inno Setup 7", "$env:LOCALAPPDATA\Programs\Inno Setup 7 (32-bit)") {
+    if (Test-Path -LiteralPath "$path\ISCC.exe") { return "$path\ISCC.exe" }
 }

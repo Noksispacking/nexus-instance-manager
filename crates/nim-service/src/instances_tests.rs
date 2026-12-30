@@ -43,6 +43,8 @@ struct FakeState {
     room_asked: Vec<usize>,
     /// Why no instance may connect.
     refused: Option<String>,
+    /// While set, Windows refuses to let accounts use Remote Desktop.
+    remote_desktop_fails: bool,
 }
 
 impl Fake {
@@ -136,7 +138,15 @@ impl Platform for Fake {
     }
 
     fn allow_remote_desktop(&self, name: &str) -> Result<(), Error> {
+        if self.state().remote_desktop_fails {
+            return Err("refused".into());
+        }
         self.record(format!("allow_rdp {name}"));
+        Ok(())
+    }
+
+    fn forget_remote_desktop(&self, sid: &str) -> Result<(), Error> {
+        self.record(format!("forget_rdp {sid}"));
         Ok(())
     }
 
@@ -242,6 +252,7 @@ fn manager(folder: &Folder, fake: &Arc<Fake>, names: &[&str]) -> InstanceManager
             roblox_user: None,
             roblox_installed: false,
             roblox_signed_in: false,
+            roblox_skipped: false,
             roblox_sign_in: false,
             windows_tuned: 0,
             roblox_tuned: 0,
@@ -486,8 +497,8 @@ fn starting_resets_a_failed_or_interrupted_setup() {
     manager.disconnect_all();
 }
 
-/// Roblox's installer opens Roblox, so the settings files of a new instance
-/// have to wait. The install and the sign-in still count: the instance is
+/// The person opened Roblox while it was set up, so the settings files of a new
+/// instance have to wait. The install and the sign-in still count: the instance is
 /// ready, and only the settings files are left once Roblox closes.
 #[test]
 fn roblox_open_after_installing_does_not_undo_the_sign_in() {
@@ -601,13 +612,77 @@ fn a_failed_setup_is_not_recorded() {
     fake.sign_in("nim-one", 3);
     let pending = manager.pending_setups().remove(0);
     roblox.begin("one", 1, SetupState::Installing);
-    let failed = Err("the installer ended with 1".to_owned());
+    let failed = Err("no launcher".to_owned().into());
     crate::roblox::finish(&manager, &roblox, &pending, 1, failed);
     assert!(matches!(
         roblox.state("one"),
         Some(SetupState::Failed { .. })
     ));
     assert!(!saved(&folder).find("one").unwrap().roblox_installed);
+    manager.disconnect_all();
+}
+
+/// Roblox's installer crashed: the person is offered Corestrap, can leave Roblox out for
+/// good, and can still set it up later.
+#[test]
+fn a_crashed_installer_can_be_skipped_replaced_and_retried() {
+    use crate::roblox::{SetUpError, finish};
+
+    let folder = Folder::new();
+    let fake = Arc::new(Fake::default());
+    let manager = manager(&folder, &fake, &["one"]);
+    let roblox = manager.roblox.clone();
+    manager.lock().find_mut("one").unwrap().launcher = Some("roblox".into());
+    manager.start("one").unwrap();
+    fake.sign_in("nim-one", 3);
+    let crash = |run| {
+        let pending = manager.pending_setups().remove(0);
+        assert!(pending.install);
+        roblox.begin("one", run, SetupState::Installing);
+        // Not while it runs.
+        assert!(manager.skip_setup("one").is_err());
+        let failed = Err(SetUpError::Installer("the installer crashed".into()));
+        finish(&manager, &roblox, &pending, run, failed);
+        pending.launcher
+    };
+    let shown = || {
+        let list = manager.list().unwrap();
+        list[0].roblox.as_ref().unwrap().setup.clone()
+    };
+
+    assert_eq!(crash(1), "roblox");
+    assert!(matches!(
+        shown(),
+        SetupState::InstallerFailed {
+            corestrap: true,
+            ..
+        }
+    ));
+    assert!(manager.pending_setups().is_empty(), "not again by itself");
+
+    // Left out: also after a restart of the instance and of the service.
+    manager.skip_setup("one").unwrap();
+    assert_eq!(shown(), SetupState::Skipped);
+    manager.restart("one", "test").unwrap();
+    fake.sign_in("nim-one", 3);
+    roblox.clear_state("one");
+    assert!(manager.pending_setups().is_empty());
+    assert!(saved(&folder).find("one").unwrap().roblox_skipped);
+
+    // Set up later after all, with Corestrap.
+    assert!(manager.retry_setup("one", Some("nonsense")).is_err());
+    manager.retry_setup("one", Some("corestrap")).unwrap();
+    assert!(!saved(&folder).find("one").unwrap().roblox_skipped);
+    assert_eq!(crash(2), "corestrap");
+    assert!(matches!(
+        shown(),
+        SetupState::InstallerFailed {
+            corestrap: false,
+            ..
+        }
+    ));
+    manager.retry_setup("one", None).unwrap();
+    assert_eq!(manager.pending_setups()[0].launcher, "corestrap");
     manager.disconnect_all();
 }
 
@@ -887,8 +962,16 @@ fn a_reconnect_waits_for_a_stop_and_then_finds_nothing_to_do() {
     assert!(error.contains("busy"), "{error}");
     assert_eq!(manager.reconnect_running(), 1, "only the other one");
     manager
-        .set_resolution("one", nim_core::view::Resolution::new(1600, 900))
+        .set_resolution("one", nim_core::view::Resolution::new(1024, 700))
         .unwrap();
+    // A size no session can have is refused, and the last one kept.
+    for (width, height) in [(320, 200), (2560, 1440), (1025, 700)] {
+        assert!(
+            manager
+                .set_resolution("one", nim_core::view::Resolution::new(width, height))
+                .is_err()
+        );
+    }
     drop(stopping);
 
     manager.stop("one").unwrap();
@@ -902,7 +985,7 @@ fn a_reconnect_waits_for_a_stop_and_then_finds_nothing_to_do() {
     // The new size was kept for the next start.
     assert_eq!(
         saved(&folder).find("one").unwrap().resolution,
-        nim_core::view::Resolution::new(1600, 900)
+        nim_core::view::Resolution::new(1024, 700)
     );
     assert_eq!(manager.doing("one"), None);
     manager.disconnect_all();
@@ -945,6 +1028,7 @@ fn teardown_removes_listed_accounts_and_data() {
     let position = |c: &str| calls.iter().position(|x| x == c).unwrap();
     assert!(position("log_off 3") < position("revoke nim-one"));
     assert!(position("revoke nim-one") < position("delete nim-one"));
+    position("forget_rdp S-1-5-21-nim-one");
     let state = fake.state();
     assert_eq!(
         state.accounts.iter().collect::<Vec<_>>(),
@@ -958,4 +1042,51 @@ fn teardown_removes_listed_accounts_and_data() {
     assert!(!public.join(nim_win::paths::FOLDER).exists());
     assert!(!public.join(nim_core::old_names::FOLDER).exists());
     assert!(public.exists());
+}
+
+/// On Windows Home an account is on the Remote Desktop connection's own access list,
+/// which deleting the account does not clear.
+#[test]
+fn remote_desktop_access_goes_with_the_instance() {
+    let folder = Folder::new();
+    let fake = Arc::new(Fake::default());
+    let manager = manager(&folder, &fake, &[]);
+    manager.add("one", None, None, None).unwrap();
+    assert!(fake.calls().contains(&"allow_rdp nim-one".to_string()));
+    manager.remove("one").unwrap();
+    let forgot = "forget_rdp S-1-5-21-nim-one".to_string();
+    assert!(fake.calls().contains(&forgot));
+
+    // A failed add leaves nothing either.
+    fake.state().calls.clear();
+    fake.state().remote_desktop_fails = true;
+    assert!(manager.add("one", None, None, None).is_err());
+    assert!(fake.calls().contains(&forgot));
+    assert!(fake.state().accounts.is_empty());
+    assert!(saved(&folder).find("one").is_none());
+}
+
+#[test]
+fn whose_session_it_is() {
+    let session = |state, user: &str| Session {
+        id: 1,
+        state,
+        user: user.to_owned(),
+        logon_ms: None,
+    };
+    let mine = |state| session(state, "nim-demo-1");
+    let other = || session("Active", "nim-demo-2");
+    assert_eq!(
+        session_use("demo-1", &[other(), mine("Disconnected")]),
+        SessionUse::Free
+    );
+    assert_eq!(
+        session_use("demo-1", &[mine("Disconnected"), mine("Active")]),
+        SessionUse::InUse
+    );
+    assert_eq!(
+        session_use("demo-1", &[other(), mine("Down")]),
+        SessionUse::Gone
+    );
+    assert_eq!(session_use("demo-1", &[]), SessionUse::Gone);
 }

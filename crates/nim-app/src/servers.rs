@@ -429,29 +429,24 @@ impl JoinServer {
                         );
                     }
                     (Some(_), false) => {
-                        ui.label(kit::muted(
-                            "Main Desktop. To launch in the instance, start it first.",
-                        ));
+                        ui.label(kit::muted("Main Desktop only: the instance isn't running."));
                     }
                     (None, true) => {
-                        ui.label(kit::muted(
-                            "Instance. Main Desktop needs an instance with a Roblox account.",
-                        ));
+                        ui.label(kit::muted("Instance only: it has no Roblox account."));
                     }
                     (None, false) => {
                         ui.label(kit::muted("Start the instance first."));
                     }
                 }
                 ui.add_space(theme::SPACE_2);
-                let about = match (place, &user) {
-                    (Place::Desktop, Some(user)) => format!(
-                        "Starts Roblox on this desktop as {user}. If that account is playing \
-                         in the instance, it is disconnected there. A browser window opens \
-                         only if Roblox needs you to finish joining."
-                    ),
-                    _ => "If Roblox is already open there, it moves to this server.".to_owned(),
-                };
-                ui.label(RichText::new(about).color(theme::TEXT_BODY));
+                if let (Place::Desktop, Some(user)) = (place, &user) {
+                    ui.label(
+                        RichText::new(format!(
+                            "If {user} is playing in the instance, it is disconnected there."
+                        ))
+                        .color(theme::TEXT_BODY),
+                    );
+                }
                 kit::dialog_footer(ui, |ui| {
                     join = kit::button_enabled(ui, ready, Kind::Primary, Some(Icon::Play), "Join")
                         .clicked()

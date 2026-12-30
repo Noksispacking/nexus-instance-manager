@@ -178,13 +178,10 @@ impl Manager {
         }
         let mut dialog = Confirm::always(
             format!("Stop {name}?"),
-            vec![
-                format!(
-                    "This signs out {name}'s Windows session. Roblox and anything else \
-                     running there closes. Other instances and this PC's desktop carry on."
-                ),
-                "Start it again any time from its page or the list.".to_owned(),
-            ],
+            vec![format!(
+                "This signs out {name}'s Windows session. Roblox and anything else \
+                     running there closes."
+            )],
             Icon::Stop,
             "Stop instance",
             Action::Operation {
@@ -309,7 +306,10 @@ impl Manager {
         let roblox = confirm::detect(&self.instances);
         let action = Action::Operation {
             label: format!("Setting up Roblox again in {name}"),
-            requests: vec![Request::RetrySetup { name: name.clone() }],
+            requests: vec![Request::RetrySetup {
+                name: name.clone(),
+                launcher: None,
+            }],
             open_after: None,
             forget: None,
         };
@@ -320,17 +320,7 @@ impl Manager {
         }
         let mut dialog = Confirm::always(
             format!("Set up Roblox again in {name}?"),
-            vec![
-                format!(
-                    "NIM installs the Roblox launcher again (latest version) and writes \
-                     the Roblox sign-in again, inside {name}'s session. It takes a minute \
-                     or two."
-                ),
-                format!(
-                    "Roblox in {name} closes while this runs. No new session is made, so \
-                     other instances and this PC's desktop are not affected."
-                ),
-            ],
+            vec![format!("Roblox in {name} closes while this runs.")],
             Icon::Refresh,
             "Set up again",
             action,

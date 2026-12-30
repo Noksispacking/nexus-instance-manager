@@ -14,6 +14,29 @@ impl Resolution {
         Self { width, height }
     }
 
+    /// Whether an instance can have this size, offered or custom: `Err` says why
+    /// not, for the person who typed it.
+    pub fn check(self) -> Result<(), String> {
+        let (min, max) = (MIN_RESOLUTION, MAX_RESOLUTION);
+        if !(min.width..=max.width).contains(&self.width) {
+            return Err(format!(
+                "The width must be from {} to {}.",
+                min.width, max.width
+            ));
+        }
+        if !(min.height..=max.height).contains(&self.height) {
+            return Err(format!(
+                "The height must be from {} to {}.",
+                min.height, max.height
+            ));
+        }
+        // H.264 pictures share their colour between 2 × 2 pixels.
+        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            return Err("The width and height must be even numbers.".into());
+        }
+        Ok(())
+    }
+
     /// One of the offered resolutions.
     pub fn is_standard(self) -> bool {
         RESOLUTIONS.contains(&self)
@@ -44,7 +67,9 @@ pub const RESOLUTIONS: [Resolution; 6] = [
 pub const DEFAULT_RESOLUTION: Resolution = Resolution::new(1920, 1080);
 /// The resolution a newly added instance starts at; it can be changed later.
 pub const NEW_INSTANCE_RESOLUTION: Resolution = Resolution::new(1366, 768);
-/// The largest resolution; shared frames are made this big.
+/// The smallest custom resolution: the smallest screen Windows itself offers.
+pub const MIN_RESOLUTION: Resolution = Resolution::new(640, 480);
+/// The largest resolution, custom ones included; shared frames are made this big.
 pub const MAX_RESOLUTION: Resolution = Resolution::new(1920, 1080);
 
 /// Frame rates offered for the live previews.
@@ -119,6 +144,28 @@ mod tests {
         assert!(NEW_INSTANCE_RESOLUTION.is_standard());
         assert!(!Resolution::new(1280, 720).is_standard());
         assert_eq!(Resolution::new(1366, 768).label(), "1366 × 768");
+    }
+
+    #[test]
+    fn custom_resolutions_stay_within_the_limits() {
+        for offered in RESOLUTIONS {
+            assert_eq!(offered.check(), Ok(()));
+        }
+        for (width, height) in [(640, 480), (800, 600), (1280, 720), (1920, 480)] {
+            assert_eq!(Resolution::new(width, height).check(), Ok(()));
+        }
+        for (width, height, why) in [
+            (638, 480, "width"),
+            (1922, 1080, "width"),
+            (640, 478, "height"),
+            (1080, 1920, "height"),
+            (801, 600, "even"),
+            (800, 601, "even"),
+            (0, 0, "width"),
+        ] {
+            let error = Resolution::new(width, height).check().unwrap_err();
+            assert!(error.contains(why), "{width} × {height}: {error}");
+        }
     }
 
     #[test]

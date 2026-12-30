@@ -31,9 +31,9 @@ commands:
                 pointed there and started; it is restarted only if it ran another
                 program, a program changed, or --restart. --result writes ok or the
                 error to <file>, for the manager's setup wizard. A first install makes a
-                System Restore point before anything else, turning System Protection on
-                if it is off, and stops if Windows makes none; --restore-point-made says
-                that the installer just made it
+                System Restore point before anything else, and stops if Windows makes
+                none (System Protection may be off); --restore-point-made says that the
+                installer just made it, or that the person goes on without one
     uninstall [--all | --remove-instances --remove-settings --remove-history
                --restore-windows]
                 stop and remove the service, undo the Remote Desktop patch and the

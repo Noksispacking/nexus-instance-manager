@@ -16,8 +16,8 @@
     Adds "-local" to the names of the zips: a build of this PC's checkout, not a release.
     Nexus-Setup.exe keeps its name.
 .PARAMETER Installer
-    Also makes the installer (installer\nexus-instance-manager.iss). Needs Inno Setup
-    6.4 or later 6.x (winget install JRSoftware.InnoSetup; GitHub's Windows runners have it).
+    Also makes the installer (installer\nexus-instance-manager.iss). Needs Inno Setup 7
+    (winget install JRSoftware.InnoSetup.7; the Release workflow installs it).
 #>
 [CmdletBinding()]
 param([string]$Version, [switch]$Local, [switch]$Installer)
@@ -45,7 +45,7 @@ if ($Local) {
 }
 if ($Installer) {
     $compiler = & (Join-Path $PSScriptRoot 'find-inno-setup.ps1')
-    if (-not $compiler) { throw 'Inno Setup 6 is not installed: winget install JRSoftware.InnoSetup' }
+    if (-not $compiler) { throw 'Inno Setup 7 is not installed: winget install JRSoftware.InnoSetup.7' }
 }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 

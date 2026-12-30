@@ -46,6 +46,12 @@ const PREVIOUS_VALUE: &str = "ServiceDll.nim-before";
 /// The scheduled task RDP Wrapper's updater runs; it puts `rdpwrap.dll` back
 /// as `ServiceDll`, which would displace TermWrap.
 const WRAPPER_TASK: &str = "RDP Wrapper Autoupdate";
+/// What the person does when another wrapper is in the way.
+const CLOSE_WRAPPERS: &str = "Close all Remote Desktop sessions and other Remote Desktop wrappers \
+    (such as RDPWrapKit or RDP Wrapper), then try again";
+/// `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_USER_MAPPED_FILE`:
+/// another program has the file open or loaded.
+const IN_USE: [i32; 3] = [32, 33, 1224];
 /// The System Restore point's description.
 const RESTORE_POINT: &str = "NIM: Remote Desktop patch (TermWrap)";
 
@@ -61,7 +67,8 @@ pub enum State {
         /// Both DLLs are in place with the expected contents.
         files_ok: bool,
     },
-    /// Some other DLL: RDP Wrapper's `rdpwrap.dll`, a user's own TermWrap, …
+    /// Some other DLL: RDP Wrapper's `rdpwrap.dll`, RDPWrapKit's own TermWrap, …
+    /// Only the person replaces it (`enable`).
     Foreign,
     /// `ServiceDll` could not be read.
     Unknown,
@@ -115,14 +122,24 @@ pub fn status() -> Status {
     let termwrap_path = payload_dir.join(TERMWRAP_DLL);
     let service_dll = scm::service_dll(SERVICE);
     let loaded = service_loaded();
-    let files = files_ok(&payload_dir);
-    let state = classify(
+    let files = files_ok(&payload_dir, loaded);
+    let mut state = classify(
         service_dll.as_deref(),
         &termwrap_path,
         rds::windows_service_dll().as_deref(),
         loaded,
         files,
     );
+    // NIM's own from before its folder was renamed: the service moves it.
+    if state == State::Foreign
+        && let (Some(dll), Ok(old)) = (&service_dll, paths::old_install_dir())
+        && same_path(dll, &old.join(TERMWRAP_DLL).to_string_lossy())
+    {
+        state = State::Ours {
+            loaded: false,
+            files_ok: files,
+        };
+    }
     Status {
         state,
         service_dll,
@@ -136,7 +153,8 @@ pub fn status() -> Status {
 /// Brings the patch up unless it is already active: what the service calls when
 /// it starts, while the patch is on. An active TermWrap is left
 /// alone (nothing is restarted); anything else — Windows' own `termsrv.dll`,
-/// another wrapper, missing files or an unloaded shim — is patched or repaired.
+/// another wrapper, missing files or an unloaded shim — is patched or repaired. The
+/// caller asks the person before it replaces another wrapper.
 ///
 /// # Errors
 ///
@@ -262,15 +280,28 @@ pub fn enable(timeout: Duration) -> Result<Report> {
         NimError::InvalidOperation(format!("cannot write ServiceDllUnloadOnStop: {e}"))
     })?;
     let dependents = scm::running_dependents(SERVICE).unwrap_or_default();
-    let restarted = restart(timeout);
+    // Only when nothing had to be changed: after a crash Windows starts the service
+    // again by itself, with TermWrap. Stopping that one would end the connections
+    // instances have made to it since.
+    let only_unloaded = matches!(
+        before.state,
+        State::Ours {
+            loaded: false,
+            files_ok: true
+        }
+    );
+    let restarted = restart(timeout, &|| only_unloaded && service_loaded());
     let loaded = wait_loaded() && stays_loaded();
     if !loaded {
         let state = scm::query(SERVICE).ok().flatten().map(|info| info.state);
         if must_put_back(restarted.is_ok(), state) {
-            let why = match restarted {
+            let mut why = match restarted {
                 Err(e) => e.to_string(),
                 Ok(()) => format!("{SERVICE} stopped soon after it started"),
             };
+            if let Some(dll) = other_termwrap() {
+                why += &format!("; {dll} is still loaded. {CLOSE_WRAPPERS}");
+            }
             return Err(put_back(&why, &dependents, timeout));
         }
     } else if let Err(e) = restarted {
@@ -455,33 +486,95 @@ pub fn same_path(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Whether `path` is a file of `len` bytes whose SHA-256 is `sha`.
-fn file_has_hash(path: &Path, len: usize, sha: &str) -> bool {
-    let Ok(data) = std::fs::read(path) else {
-        return false;
+/// What a payload file on disk is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDisk {
+    Expected,
+    /// Missing, unreadable or another file.
+    Other,
+    /// Another program keeps it from being read.
+    InUse,
+}
+
+/// Compares the file at `path` with the `len` bytes whose SHA-256 is `sha`.
+fn on_disk(path: &Path, len: usize, sha: &str) -> OnDisk {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if is_in_use(&e) => return OnDisk::InUse,
+        Err(_) => return OnDisk::Other,
     };
-    if data.len() != len {
-        return false;
+    if data.len() == len && format!("{:x}", Sha256::digest(&data)) == sha {
+        OnDisk::Expected
+    } else {
+        OnDisk::Other
     }
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    format!("{:x}", hasher.finalize()) == sha
 }
 
-/// Both payload DLLs are in `dir` with the expected contents.
-fn files_ok(dir: &Path) -> bool {
-    PAYLOAD
+fn is_in_use(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| IN_USE.contains(&code))
+}
+
+/// Both payload DLLs are in `dir` with the expected contents. While NIM's shim is
+/// `loaded`, a file that another program keeps from being read counts as well: the
+/// patch works, and repairing it would only end every session.
+fn files_ok(dir: &Path, loaded: bool) -> bool {
+    PAYLOAD.iter().all(
+        |(name, bytes, sha)| match on_disk(&dir.join(name), bytes.len(), sha) {
+            OnDisk::Expected => true,
+            OnDisk::InUse => loaded,
+            OnDisk::Other => false,
+        },
+    )
+}
+
+/// The paths of every `TermWrap.dll` loaded in the running `TermService` process.
+fn loaded_termwraps() -> Vec<String> {
+    scm::process_id(SERVICE)
+        .and_then(|pid| process::module_paths(pid).ok())
+        .map(termwraps)
+        .unwrap_or_default()
+}
+
+fn termwraps(modules: Vec<String>) -> Vec<String> {
+    modules
+        .into_iter()
+        .filter(|path| {
+            path.rsplit('\\')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(TERMWRAP_DLL))
+        })
+        .collect()
+}
+
+/// The folders NIM's own shim may be loaded from: the old one until `TermService`
+/// restarts after a move (`move_from`).
+fn own_folders() -> Vec<PathBuf> {
+    [paths::install_dir(), paths::old_install_dir()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Whether `dll` is the shim in one of `folders`. By its whole path: RDPWrapKit's
+/// has the same name.
+fn is_own(dll: &str, folders: &[PathBuf]) -> bool {
+    folders
         .iter()
-        .all(|(name, bytes, sha)| file_has_hash(&dir.join(name), bytes.len(), sha))
+        .any(|folder| same_path(dll, &folder.join(TERMWRAP_DLL).to_string_lossy()))
 }
 
-/// Whether `TermWrap.dll` is loaded in the running `TermService` process.
+/// Whether NIM's `TermWrap.dll` is loaded in the running `TermService` process.
 fn service_loaded() -> bool {
-    let want = TERMWRAP_DLL.to_ascii_lowercase();
-    let Some(pid) = scm::process_id(SERVICE) else {
-        return false;
-    };
-    process::module_names(pid).is_ok_and(|modules| modules.contains(&want))
+    let folders = own_folders();
+    loaded_termwraps().iter().any(|dll| is_own(dll, &folders))
+}
+
+/// Another program's `TermWrap.dll` that `TermService` still has loaded.
+fn other_termwrap() -> Option<String> {
+    let folders = own_folders();
+    loaded_termwraps()
+        .into_iter()
+        .find(|dll| !is_own(dll, &folders))
 }
 
 /// Writes the payload DLLs into `dir`, replacing only what differs. A loaded DLL
@@ -489,18 +582,29 @@ fn service_loaded() -> bool {
 fn write_payload(dir: &Path) -> Result<()> {
     for (name, bytes, sha) in PAYLOAD {
         let path = dir.join(name);
-        if file_has_hash(&path, bytes.len(), sha) {
-            continue;
+        match on_disk(&path, bytes.len(), sha) {
+            OnDisk::Expected => continue,
+            OnDisk::InUse => return Err(in_use(&path)),
+            OnDisk::Other => {}
         }
         if path.exists() {
-            let old = dir.join(format!("{name}.old"));
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(&path, &old);
+            // One set aside earlier can itself still be loaded.
+            for n in 0..10 {
+                let old = dir.join(format!("{name}.{n}.old"));
+                if std::fs::rename(&path, &old).is_ok() {
+                    break;
+                }
+            }
         }
-        std::fs::write(&path, bytes)
-            .map_err(|e| NimError::io(e, format!("cannot write {}", path.display())))?;
+        std::fs::write(&path, bytes).map_err(|e| {
+            if is_in_use(&e) {
+                in_use(&path)
+            } else {
+                NimError::io(e, format!("cannot write {}", path.display()))
+            }
+        })?;
     }
-    if !files_ok(dir) {
+    if !files_ok(dir, false) {
         return Err(NimError::InvalidOperation(format!(
             "the TermWrap files in {} are not the expected ones",
             dir.display()
@@ -509,8 +613,22 @@ fn write_payload(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn restart(timeout: Duration) -> Result<()> {
-    scm::restart_with_dependents(SERVICE, timeout)
+fn in_use(path: &Path) -> NimError {
+    NimError::InvalidOperation(format!(
+        "another program is using {}. {CLOSE_WRAPPERS}",
+        path.display()
+    ))
+}
+
+/// Restarts `TermService`, unless `keep` says that it runs as it should by the time it
+/// would be stopped.
+fn restart(timeout: Duration, keep: &dyn Fn() -> bool) -> Result<()> {
+    scm::restart_unless(SERVICE, timeout, keep)
+        .map(|restarted| {
+            if !restarted {
+                info!("{SERVICE} already runs with TermWrap again; not restarted");
+            }
+        })
         .map_err(|e| NimError::InvalidOperation(format!("cannot restart {SERVICE}: {e}")))
 }
 
@@ -728,5 +846,114 @@ mod tests {
             r"C:\Windows\System32\termsrv.dll",
             r"C:\Program Files\nexus-instance-manager\TermWrap.dll"
         ));
+    }
+    /// An empty folder of this test's own, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("nim-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Another program that keeps a file to itself, as a wrapper does.
+    struct Holder(std::process::Child);
+
+    impl Holder {
+        fn of(path: &Path) -> Self {
+            use std::io::{BufRead, BufReader};
+            let script = format!(
+                "$f = [IO.File]::Open('{}', 'Open', 'Read', 'None'); 'held'; Start-Sleep 60",
+                path.display()
+            );
+            let mut child = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "held");
+            Self(child)
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_dll_another_program_holds_asks_to_close_wrappers() {
+        let folder = Folder::new("held-dll");
+        let dll = folder.0.join(TERMWRAP_DLL);
+        std::fs::write(&dll, b"another wrapper's").unwrap();
+        let holder = Holder::of(&dll);
+        let error = write_payload(&folder.0).unwrap_err().to_string();
+        assert!(error.contains("another program is using"), "{error}");
+        assert!(error.contains(CLOSE_WRAPPERS), "{error}");
+        // Try again, once it is closed.
+        drop(holder);
+        write_payload(&folder.0).unwrap();
+        assert!(files_ok(&folder.0, false));
+    }
+
+    #[test]
+    fn a_working_patch_is_left_alone_while_its_file_is_held() {
+        let folder = Folder::new("held-own-dll");
+        write_payload(&folder.0).unwrap();
+        let _holder = Holder::of(&folder.0.join(TERMWRAP_DLL));
+        assert!(files_ok(&folder.0, true));
+        assert!(!files_ok(&folder.0, false));
+    }
+
+    #[test]
+    fn a_termwrap_loaded_from_another_folder_is_not_nims() {
+        // Any DLL will do: only where it is loaded from counts.
+        let theirs = Folder::new("rdpwrapkit");
+        let dll = theirs.0.join(TERMWRAP_DLL);
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        std::fs::copy(system.join(r"System32\version.dll"), &dll).unwrap();
+        // The program with the DLL loaded, as TermService has it: this copy of
+        // PowerShell, which ends with the test.
+        use std::io::{BufRead, BufReader};
+        let script = format!(
+            "Add-Type -Namespace W -Name K -MemberDefinition '[DllImport(\"kernel32\", \
+             CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibrary(string p);'; \
+             if ([W.K]::LoadLibrary('{}') -ne 0) {{ 'held' }}; Start-Sleep 60",
+            dll.display()
+        );
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let loader = Holder(child);
+        assert_eq!(line.trim(), "held");
+        let loaded = termwraps(process::module_paths(loader.0.id()).unwrap());
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        let nims = [PathBuf::from(r"C:\Program Files\nexus-instance-manager")];
+        assert!(!is_own(&loaded[0], &nims));
+        // Its folder can still be written to: the loaded file is set aside.
+        write_payload(&theirs.0).unwrap();
+        assert!(files_ok(&theirs.0, false));
+        drop(loader);
     }
 }

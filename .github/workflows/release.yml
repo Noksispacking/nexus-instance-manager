@@ -97,10 +97,20 @@ jobs:
           ) -join ' '
           cargo build --release --locked -p nim-service -p nim-app -p nim-agent
 
+      - name: Inno Setup 7
+        # The runner image has version 6 only.
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'the Inno Setup download is not the expected file'
+          }
+          $process = Start-Process $file '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup did not install: exit code $($process.ExitCode)" }
+
       - name: Package
         id: package
         # The same script build.ps1 uses, so local and published zips match.
-        # The installer is compiled by the Inno Setup 6 the runner image has.
         run: |
           $version = '${{ steps.version.outputs.version }}'
           ./installer/package.ps1 -Version $version -Installer
@@ -208,6 +218,9 @@ jobs:
           if ($service.ProcessId -eq $before) { throw 'the service was not restarted' }
           $toml = Get-Content -Raw "$env:ProgramData\nexus-instance-manager\service.toml"
           if (-not $toml.Contains($sid)) { throw 'the service allows another user' }
+          # What the update window reads: 4 is done.
+          $stage = (Get-ItemProperty 'HKLM:\SOFTWARE\NexusInstanceManager\Update').Stage
+          if ($stage -ne 4) { throw "the installer says the update is at stage $stage" }
 
       - name: Service log
         if: always()

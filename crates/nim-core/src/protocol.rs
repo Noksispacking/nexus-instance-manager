@@ -62,12 +62,14 @@ use crate::view::Resolution;
 // 45: Request::SetRdpPatch turns the Remote Desktop patch on or off; RdpPatchInfo has
 //     `off` and `given_up`, PatchAttempt `failures` and `versions`.
 // 46: ProcessUsage carries disk_rate and network_rate; ProcessRole::Browser.
+// 47: RdpPatchInfo has `wrapper`; SetupState InstallerFailed and Skipped; RetrySetup
+//     has `launcher`; Request::SkipSetup and FixHost.
 //
 // The gate is exact: a client and a service talk only at the same version, so any
 // change to a request, a response or a type they carry bumps it. The test
 // `golden_tags_match_this_version` lists every tag of this version and fails when
 // they change without the list (and so, as a reminder, the version).
-pub const PROTOCOL_VERSION: u32 = 46;
+pub const PROTOCOL_VERSION: u32 = 47;
 /// Longest window `Request::Report` accepts: the history keeps 30 days.
 pub const MAX_REPORT_HOURS: u32 = 30 * 24;
 /// Most events `Request::Events` returns.
@@ -93,7 +95,7 @@ pub enum Request {
         name: String,
         #[serde(default)]
         roblox: Option<NewRoblox>,
-        /// Its screen size from the start (one of `view::RESOLUTIONS`), so it need
+        /// Its screen size from the start (`Resolution::check`), so it need
         /// not reconnect to change it; `None`: `view::NEW_INSTANCE_RESOLUTION`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolution: Option<Resolution>,
@@ -104,8 +106,17 @@ pub enum Request {
     },
     /// The launchers and saved Roblox accounts the Add instance window offers.
     RobloxOptions,
-    /// Runs a failed Roblox setup again.
+    /// Runs a failed or skipped Roblox setup again.
     RetrySetup {
+        name: String,
+        /// Install with this launcher (`LauncherInfo::id`) from now on; `None`: the
+        /// instance's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launcher: Option<String>,
+    },
+    /// Leaves Roblox out of the instance after its installer failed: it stays a plain
+    /// Windows session until `RetrySetup`.
+    SkipSetup {
         name: String,
     },
     RemoveInstance {
@@ -285,6 +296,10 @@ pub enum Request {
     /// a warning when the repair only partly worked (no System Restore point, shim not
     /// loaded); `Error` when the patch is turned off.
     RepairRdpPatch,
+    /// Repairs whatever the host checks call a problem and the service can fix, that patch
+    /// included, whatever failed before. Not another program's wrapper: that takes
+    /// `RepairRdpPatch`. Replies `Response::Done`; `CheckHost` says what is left.
+    FixHost,
     /// Turns that patch on or off (`rdp_patch` in `service.toml`) and applies it or
     /// puts Windows' own Remote Desktop back at once. Without it instances cannot run
     /// on client editions of Windows. Replies as `RepairRdpPatch` does.
@@ -350,6 +365,7 @@ impl Request {
             Self::AddInstance { .. } => "add_instance",
             Self::RobloxOptions => "roblox_options",
             Self::RetrySetup { .. } => "retry_setup",
+            Self::SkipSetup { .. } => "skip_setup",
             Self::RemoveInstance { .. } => "remove_instance",
             Self::StartInstance { .. } => "start_instance",
             Self::StopInstance { .. } => "stop_instance",
@@ -380,6 +396,7 @@ impl Request {
             Self::JoinServer { .. } => "join_server",
             Self::Diagnose => "diagnose",
             Self::RepairRdpPatch => "repair_rdp_patch",
+            Self::FixHost => "fix_host",
             Self::SetRdpPatch { .. } => "set_rdp_patch",
             Self::SetConsoleAutoLogon { .. } => "set_console_auto_logon",
             Self::InstancePassword { .. } => "instance_password",
@@ -1073,10 +1090,10 @@ mod tests {
             .collect()
     }
 
-    /// Every request and response tag of protocol 46. A change here is a change to
+    /// Every request and response tag of protocol 47. A change here is a change to
     /// the contract: bump `PROTOCOL_VERSION`, add a line to its history, and
     /// update this list with it.
-    const GOLDEN_VERSION: u32 = 46;
+    const GOLDEN_VERSION: u32 = 47;
     const GOLDEN_REQUESTS: &[&str] = &[
         "hello",
         "ping",
@@ -1084,6 +1101,7 @@ mod tests {
         "add_instance",
         "roblox_options",
         "retry_setup",
+        "skip_setup",
         "remove_instance",
         "start_instance",
         "stop_instance",
@@ -1114,6 +1132,7 @@ mod tests {
         "join_server",
         "diagnose",
         "repair_rdp_patch",
+        "fix_host",
         "set_rdp_patch",
         "set_console_auto_logon",
         "instance_password",

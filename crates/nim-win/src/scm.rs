@@ -491,6 +491,17 @@ pub fn restart_with_dependents(name: &str, timeout: Duration) -> Result<()> {
     restart_and_start(name, &[], timeout)
 }
 
+/// As [`restart_with_dependents`], but leaves `name` running when `keep` says so once
+/// the services that depend on it have stopped, which can take a while: Windows may
+/// have started it again meanwhile. Returns whether it was restarted.
+///
+/// # Errors
+///
+/// When a service cannot be stopped or started within `timeout`.
+pub fn restart_unless(name: &str, timeout: Duration, keep: &dyn Fn() -> bool) -> Result<bool> {
+    restart(name, &[], timeout, keep)
+}
+
 /// The running services that depend on `name`, in the order Windows stops them.
 ///
 /// # Errors
@@ -507,6 +518,15 @@ pub fn running_dependents(name: &str) -> Result<Vec<String>> {
 ///
 /// When a service cannot be stopped or started in time.
 pub fn restart_and_start(name: &str, also: &[String], timeout: Duration) -> Result<()> {
+    restart(name, also, timeout, &|| false).map(|_| ())
+}
+
+fn restart(
+    name: &str,
+    also: &[String],
+    timeout: Duration,
+    keep: &dyn Fn() -> bool,
+) -> Result<bool> {
     let manager = open_manager(SC_MANAGER_CONNECT)?;
     // Windows lists dependents in the order they must be stopped.
     let mut dependents = dependents_in(&manager, name, SERVICE_ACTIVE)?;
@@ -518,9 +538,12 @@ pub fn restart_and_start(name: &str, also: &[String], timeout: Duration) -> Resu
             dependents.push(dependent.clone());
         }
     }
-    stop_and_wait(&manager, name, timeout)?;
+    let kept = keep();
+    if !kept {
+        stop_and_wait(&manager, name, timeout)?;
+    }
     start_and_wait(&manager, name, timeout)?;
-    let mut result = Ok(());
+    let mut result = Ok(!kept);
     for dependent in dependents.iter().rev() {
         if let Err(e) = start_and_wait(&manager, dependent, timeout)
             && result.is_ok()

@@ -3224,7 +3224,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nim-agent"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "nim-core",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "nim-app"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3261,7 +3261,7 @@ dependencies = [
 
 [[package]]
 name = "nim-core"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "semver",
  "serde",
@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "nim-inspect"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "iced-x86",
  "nim-core",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "nim-rdp"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bytes",
  "ironrdp-blocking",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "nim-rdp-patch"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "nim-core",
  "nim-win",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "nim-service"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "nim-core",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "nim-store"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "nim-core",
  "rusqlite",
@@ -3354,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "nim-win"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "nim-core",
  "thiserror 2.0.21",

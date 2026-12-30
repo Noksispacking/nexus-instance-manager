@@ -138,6 +138,15 @@ pub enum SetupState {
     Failed {
         error: String,
     },
+    /// The launcher's installer crashed, failed or never ended. The person tries
+    /// again, uses Corestrap instead or leaves Roblox out.
+    InstallerFailed {
+        error: String,
+        /// Whether Corestrap can be used instead.
+        corestrap: bool,
+    },
+    /// The person left Roblox out: a plain Windows session until they set it up.
+    Skipped,
 }
 
 impl SetupState {
@@ -148,7 +157,10 @@ impl SetupState {
             Self::Installing => "installing and signing in…".into(),
             Self::Ready => "ready".into(),
             Self::NoTemplate => "installed, not signed in".into(),
-            Self::Failed { error } => format!("setup failed: {error}"),
+            Self::Failed { error } | Self::InstallerFailed { error, .. } => {
+                format!("setup failed: {error}")
+            }
+            Self::Skipped => "Roblox not installed".into(),
         }
     }
 
@@ -302,9 +314,58 @@ pub struct SignInFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromSetup {
-    Progress { step: String },
+    Progress {
+        step: String,
+    },
     Done,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
+    /// The installer ran and did not succeed. `code` is its exit code, when it ended.
+    InstallerFailed {
+        code: Option<u32>,
+    },
+}
+
+/// The id of the launcher that can stand in for one whose installer fails.
+pub const CORESTRAP: &str = "corestrap";
+
+/// Whether an exit code is Windows ending a program that crashed: an NTSTATUS error,
+/// such as 0xC0000409 (`STATUS_STACK_BUFFER_OVERRUN`, a program's own emergency stop).
+pub fn is_crash(code: u32) -> bool {
+    (0xC000_0000..0xD000_0000).contains(&code)
+}
+
+/// What the person reads when the installer failed; `module` is the file it crashed
+/// in, when Windows noted it.
+pub fn installer_error(code: Option<u32>, module: Option<&str>) -> String {
+    match code {
+        Some(code) if is_crash(code) => {
+            let place = module.map_or_else(String::new, |m| format!(" in {m}"));
+            format!("the installer crashed{place} (0x{code:08X})")
+        }
+        Some(code) => format!("the installer ended with exit code {code}"),
+        None => format!(
+            "the installer was still running after {} minutes",
+            INSTALL_TIMEOUT_SECS / 60
+        ),
+    }
+}
+
+/// The file `program` crashed in, from the newest matching "Application Error" event in
+/// `xml` (`wevtutil qe Application /f:xml`). The event's data are, in order: program,
+/// its version and time, module, its version and time, exception code, …
+pub fn crash_module(xml: &str, program: &str) -> Option<String> {
+    xml.split("<Event ").skip(1).find_map(|event| {
+        let data: Vec<&str> = event
+            .split("<Data")
+            .skip(1)
+            .filter_map(|part| part.split_once('>')?.1.split_once("</Data>").map(|d| d.0))
+            .collect();
+        let module = data.get(3)?.trim();
+        (data.first()?.trim().eq_ignore_ascii_case(program) && !module.is_empty())
+            .then(|| crate::untrusted::log_text(module))
+    })
 }
 
 /// What the service makes of one message from `nexus-instance-manager-setup`.
@@ -316,6 +377,8 @@ pub enum SetupStep {
     Done,
     /// The run failed: the helper's error, bounded.
     Failed(String),
+    /// The installer did, with this exit code.
+    InstallerFailed(Option<u32>),
 }
 
 /// One setup run as the service sees it. `nexus-instance-manager-setup` runs as the instance's
@@ -352,6 +415,7 @@ impl SetupConversation {
             ),
             FromSetup::Done => SetupStep::Done,
             FromSetup::Failed { error } => SetupStep::Failed(log_text(&error)),
+            FromSetup::InstallerFailed { code } => SetupStep::InstallerFailed(code),
         }
     }
 }
@@ -498,6 +562,51 @@ pub fn server_web_link(link: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn an_installer_crash_is_told_from_a_failure() {
+        assert_eq!(
+            installer_error(Some(0xC000_0409), Some("ucrtbase.dll")),
+            "the installer crashed in ucrtbase.dll (0xC0000409)"
+        );
+        assert_eq!(
+            installer_error(Some(0xC000_0005), None),
+            "the installer crashed (0xC0000005)"
+        );
+        assert_eq!(
+            installer_error(Some(1), None),
+            "the installer ended with exit code 1"
+        );
+        assert!(installer_error(None, None).contains("still running after 15 minutes"));
+    }
+
+    #[test]
+    fn the_crashed_module_is_read_from_windows_events() {
+        let event = |program: &str, module: &str| {
+            format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>\
+                 <Provider Name='Application Error'/><EventID>1000</EventID></System><EventData>\
+                 <Data Name='AppName'>{program}</Data><Data Name='AppVersion'>1.0.0.0</Data>\
+                 <Data Name='AppTimeStamp'>65000000</Data><Data Name='ModuleName'>{module}</Data>\
+                 <Data Name='ExceptionCode'>c0000409</Data></EventData></Event>"
+            )
+        };
+        let xml = event("other.exe", "a.dll")
+            + &event("RobloxPlayerInstaller.exe", "ucrtbase.dll")
+            + &event("RobloxPlayerInstaller.exe", "older.dll");
+        assert_eq!(
+            crash_module(&xml, "robloxplayerinstaller.exe").as_deref(),
+            Some("ucrtbase.dll")
+        );
+        // Windows 10 names none of the data.
+        let plain = xml
+            .replace(" Name='AppName'", "")
+            .replace(" Name='ModuleName'", "");
+        assert_eq!(crash_module(&plain, "other.exe").as_deref(), Some("a.dll"));
+        assert_eq!(crash_module(&xml, "missing.exe"), None);
+        assert_eq!(crash_module("", "other.exe"), None);
+        assert_eq!(crash_module("<Event ><Data>", "other.exe"), None);
+    }
 
     #[test]
     fn server_pages() {

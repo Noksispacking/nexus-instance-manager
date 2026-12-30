@@ -122,8 +122,11 @@ pub(crate) fn dispatch(request: &Request, parts: &Parts) -> Response {
         Request::JoinServer { name, link } => instances
             .join_server(name, link)
             .map(|()| Response::Done { warning: None }),
-        Request::RetrySetup { name } => instances
-            .retry_setup(name)
+        Request::RetrySetup { name, launcher } => instances
+            .retry_setup(name, launcher.as_deref())
+            .map(|()| Response::Done { warning: None }),
+        Request::SkipSetup { name } => instances
+            .skip_setup(name)
             .map(|()| Response::Done { warning: None }),
         Request::RemoveInstance { name } => instances
             .remove(name)
@@ -141,6 +144,12 @@ pub(crate) fn dispatch(request: &Request, parts: &Parts) -> Response {
         Request::RepairRdpPatch => {
             info!("Remote Desktop patch repair asked for");
             crate::host::repair_rdp_patch(Some(&parts.recorder))
+                .map(|warning| Response::Done { warning })
+                .map_err(Into::into)
+        }
+        Request::FixHost => {
+            info!("repair of the host's problems asked for");
+            crate::host::fix_now(Some(&parts.recorder))
                 .map(|warning| Response::Done { warning })
                 .map_err(Into::into)
         }

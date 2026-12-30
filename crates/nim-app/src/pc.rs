@@ -121,6 +121,30 @@ impl Manager {
                     },
                 ));
             }
+            Ask::Repair if self.rdp_patch.wrapper.is_some() => {
+                let dll = self.rdp_patch.wrapper.as_deref().unwrap_or_default();
+                self.confirm = Some(Confirm::always(
+                    "Close every Remote Desktop session and wrapper first",
+                    vec![
+                        format!(
+                            "{} is in use on this PC ({dll}). Close all Remote Desktop \
+                             sessions, and close or uninstall the wrapper, then continue.",
+                            host::wrapper_name(dll)
+                        ),
+                        "NIM's own patch takes its place and Remote Desktop Services \
+                         restarts. A System Restore point is made first."
+                            .to_owned(),
+                    ],
+                    Icon::Warning,
+                    "Continue",
+                    Action::Operation {
+                        label: "Replacing the other Remote Desktop wrapper".into(),
+                        requests: vec![Request::RepairRdpPatch],
+                        open_after: None,
+                        forget: None,
+                    },
+                ));
+            }
             Ask::Repair => {
                 let first = !self.rdp_patch.ours;
                 let mut body = vec![
@@ -227,7 +251,9 @@ impl Manager {
                 let room = if action { 200.0 } else { 0.0 };
                 kit::check_row(ui, tone, &check.title, value, note, room, |ui| {
                     if check.id == host::CONCURRENT_SESSIONS && !self.rdp_patch.off {
-                        let label = if self.rdp_patch.ours {
+                        let label = if self.rdp_patch.wrapper.is_some() {
+                            "Replace it"
+                        } else if self.rdp_patch.ours {
                             "Repair now"
                         } else {
                             "Install patch"
@@ -281,6 +307,12 @@ impl Manager {
                     "Turned off",
                     "Windows allows one session at a time, so instances cannot run.".to_owned(),
                 )
+            } else if let Some(dll) = &patch.wrapper {
+                (
+                    Tone::Danger,
+                    "Another wrapper is in use",
+                    format!("Remote Desktop Services loads {dll}."),
+                )
             } else if patch.given_up {
                 (
                     Tone::Danger,
@@ -316,9 +348,14 @@ impl Manager {
                 kit::status(ui, label, tone, false);
                 ui.label(RichText::new(state).color(theme::TEXT_BODY));
             });
+            let repair = if patch.wrapper.is_some() {
+                "Replace it"
+            } else {
+                "Repair now"
+            };
             if !active
                 && !patch.off
-                && kit::button(ui, Kind::Secondary, Some(Icon::Refresh), "Repair now").clicked()
+                && kit::button(ui, Kind::Secondary, Some(Icon::Refresh), repair).clicked()
             {
                 ask = Some(Ask::Repair);
             }

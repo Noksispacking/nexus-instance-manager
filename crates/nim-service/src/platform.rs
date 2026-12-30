@@ -6,7 +6,7 @@ use std::path::Path;
 
 use nim_win::security::SecurityDescriptor;
 use nim_win::sessions::Session;
-use nim_win::{accounts, rights, sessions};
+use nim_win::{accounts, listener, rights, sessions};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -28,8 +28,11 @@ pub trait Platform: Send + Sync {
     fn delete_account(&self, name: &str) -> Result<(), BoxError>;
     /// The account's SID, if it exists.
     fn account_sid(&self, name: &str) -> Option<String>;
-    /// Adds the account to Remote Desktop Users.
+    /// Lets the account use the PC's Remote Desktop connection: through Remote
+    /// Desktop Users, or by itself where Windows does not have that group (Home).
     fn allow_remote_desktop(&self, name: &str) -> Result<(), BoxError>;
+    /// Undoes what [`Self::allow_remote_desktop`] gave the account `sid` by itself.
+    fn forget_remote_desktop(&self, sid: &str) -> Result<(), BoxError>;
     /// Grants the account the right to sign in over Remote Desktop.
     fn grant_remote_logon(&self, name: &str) -> Result<(), BoxError>;
     /// Takes every user right from the account, before it is deleted.
@@ -96,7 +99,23 @@ impl Platform for Windows {
     }
 
     fn allow_remote_desktop(&self, name: &str) -> Result<(), BoxError> {
-        Ok(accounts::allow_remote_desktop(name)?)
+        if accounts::join_remote_desktop_users(name)? == accounts::Membership::NoGroup {
+            let sid = accounts::sid(name).ok_or_else(|| format!("no SID for account {name}"))?;
+            if listener::allow(&sid)? {
+                tracing::info!(
+                    account = name,
+                    "this Windows has no Remote Desktop Users group: allowed the account itself"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_remote_desktop(&self, sid: &str) -> Result<(), BoxError> {
+        if listener::forget(sid)? {
+            tracing::info!("took an account off the Remote Desktop connection's access list");
+        }
+        Ok(())
     }
 
     fn grant_remote_logon(&self, name: &str) -> Result<(), BoxError> {

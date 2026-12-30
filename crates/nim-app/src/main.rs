@@ -28,6 +28,7 @@ mod previews;
 mod profiling;
 mod rate;
 mod redraw_cap;
+mod resolution;
 mod resources;
 mod safety;
 mod servers;
@@ -40,6 +41,8 @@ mod status;
 mod theme;
 #[cfg(windows)]
 mod uninstall;
+#[cfg(windows)]
+mod update_window;
 mod updates;
 mod view_sender;
 mod window_watch;
@@ -89,11 +92,10 @@ fn picture_stalled(instance: Option<&InstanceStatus>) -> bool {
 }
 /// Space between previews in the grid.
 const GAP: f32 = 12.0;
-/// Size of the previous/next buttons beside the open instance, in points.
-const NAV_WIDTH: f32 = 56.0;
-const NAV_HEIGHT: f32 = 112.0;
-/// Space between those buttons and the open view's panel, in points.
-const NAV_GAP: f32 = 14.0;
+/// What stays free around the open view's panel, in points.
+const FOCUS_AROUND: f32 = 8.0;
+/// The heading row over the open instance's picture, with the space under it.
+const FOCUS_HEADING: f32 = theme::CONTROL_HEIGHT + theme::SPACE_2 + 4.0;
 /// The open view is never narrower than this, so its heading row fits.
 const FOCUS_MIN_WIDTH: f32 = 640.0;
 
@@ -183,6 +185,13 @@ fn fitted_cell(cell: egui::Vec2, room: egui::Vec2, pixels_per_point: f32) -> egu
 /// How long to wait for the screenshot behind the open instance before opening anyway.
 const SCREENSHOT_WAIT: Duration = Duration::from_millis(500);
 
+/// The room for the open instance's picture in a window `screen` big: all of it but the
+/// panel's edge and heading.
+fn focus_room(screen: egui::Vec2) -> egui::Vec2 {
+    let edge = 2.0 * (FOCUS_AROUND + f32::from(theme::FOCUS_MARGIN));
+    screen - egui::vec2(edge, edge + FOCUS_HEADING)
+}
+
 /// A rectangle `pixels` screen pixels big, centred in `area`, with its corner on a
 /// screen pixel so a picture of exactly that size is drawn 1:1, unblurred.
 fn pixel_rect(area: egui::Rect, pixels: egui::Vec2, pixels_per_point: f32) -> egui::Rect {
@@ -204,6 +213,21 @@ fn fit(size: egui::Vec2, room: egui::Vec2) -> egui::Vec2 {
     } else {
         egui::Vec2::ZERO
     }
+}
+
+/// Where a `screen` pixels big is drawn in a preview's `cell` (both in pixels). A
+/// shape near the cell's, as every offered size has, fills it, stretched a little;
+/// others keep their shape, with room left beside or above them.
+fn preview_size(screen: egui::Vec2, cell: egui::Vec2) -> egui::Vec2 {
+    const STRETCH_AT_MOST: f32 = 1.12;
+    let stretch = (screen.x / screen.y) / (cell.x / cell.y);
+    if !stretch.is_finite()
+        || stretch <= 0.0
+        || (1.0 / STRETCH_AT_MOST..=STRETCH_AT_MOST).contains(&stretch)
+    {
+        return cell;
+    }
+    (screen * (cell.x / screen.x).min(cell.y / screen.y)).round()
 }
 
 /// A blurred copy of the window, shown behind the open instance.
@@ -443,6 +467,16 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     if std::env::args().any(|a| a == uninstall::UNINSTALL_ARG) {
         uninstall::run();
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == update_window::SHOW_ARG) {
+        update_window::show_in_sessions();
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == update_window::WINDOW_ARG) {
+        update_window::run();
         return Ok(());
     }
     // A new log for each start; a browser window or a relaunch is part of one.
@@ -1114,6 +1148,8 @@ struct Manager {
     passwords_window: Option<passwords::PasswordsWindow>,
     /// The dialog that joins a server, while open.
     join_server: Option<servers::JoinServer>,
+    /// The dialog that takes an instance's custom screen size, while open.
+    custom_size: Option<resolution::CustomSize>,
     grid: frames::Grid,
     input: input::InputSender,
     /// The PC's cursor, held for a game in the open instance.
@@ -1257,6 +1293,7 @@ impl Manager {
             resolved_checks: HashSet::new(),
             passwords_window: None,
             join_server: None,
+            custom_size: None,
             grid: {
                 let ctx = ctx.clone();
                 frames::Grid::start(move || ctx.request_repaint())
@@ -2212,6 +2249,26 @@ impl Manager {
         }
     }
 
+    /// The custom screen size dialog, while open.
+    fn custom_size_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.custom_size else {
+            return;
+        };
+        let name = dialog.instance.clone();
+        if !self.instances.iter().any(|i| i.name == name) {
+            self.custom_size = None;
+            return;
+        }
+        match dialog.show(ctx) {
+            resolution::Outcome::Open => {}
+            resolution::Outcome::Closed => self.custom_size = None,
+            resolution::Outcome::Chosen(resolution) => {
+                self.custom_size = None;
+                self.change_resolution(ctx, name, resolution);
+            }
+        }
+    }
+
     /// The Join a server dialog, while open.
     fn join_server_dialog(&mut self, ctx: &egui::Context) {
         if let Some(dialog) = &mut self.join_server {
@@ -2352,6 +2409,7 @@ impl Manager {
                 loaded: self.loaded,
                 instances: &self.instances,
                 checks: &self.checks,
+                wrapper: self.rdp_patch.wrapper.as_deref(),
                 first_run: !self.settings.setup_done,
             };
             let outcome = wizard.show(ctx, frame, &state);
@@ -2386,6 +2444,7 @@ impl Manager {
                 self.start_refresh(ctx);
                 self.activity.last_history = None;
             }
+            setup::Outcome::Act(act) => self.act_on(ctx, act),
             setup::Outcome::Confirm(ask) => {
                 let service = matches!(ask, setup::Ask::Service { .. });
                 let (title, what, label) = match ask {
@@ -2484,8 +2543,7 @@ impl Manager {
         // and stepped through with the mouse only.
         let ppp = ctx.pixels_per_point();
         let screen = ctx.content_rect();
-        // Room for the picture, less the previous/next buttons either side.
-        let room = screen.size() * 0.9 - egui::vec2(32.0 + 2.0 * (NAV_WIDTH + NAV_GAP), 72.0);
+        let room = focus_room(screen.size());
         let previous = self.neighbour(false).map(str::to_owned);
         let next = self.neighbour(true).map(str::to_owned);
         let position = self.focus.as_ref().and_then(|f| {
@@ -2526,13 +2584,8 @@ impl Manager {
         let mut image_rect = None;
         let mut overlay_on = self.settings.developer_overlay;
         let picture = target_size / ppp;
-        // The picture with a button either side; the view is exactly this wide (or
-        // the heading's minimum), so the picture sits centred in it, and the view
-        // is centred in the window.
-        // The previous/next buttons float outside the panel, over the blurred
-        // backdrop, so the panel is as wide as the picture.
-        let row = picture;
-        let width = row.x.max(FOCUS_MIN_WIDTH);
+        // The panel is as wide as the picture, or as its heading needs.
+        let width = picture.x.max(FOCUS_MIN_WIDTH.min(room.x));
         let modal = egui::Modal::new(egui::Id::unique("focus"))
             .frame(theme::dialog_frame(theme::FOCUS_MARGIN))
             .backdrop_color(egui::Color32::from_black_alpha(dim))
@@ -2544,6 +2597,18 @@ impl Manager {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::icon_button(ui, kit::Icon::Close, "Close").clicked() {
                             close = true;
+                        }
+                        // Hidden when nothing else runs.
+                        for (neighbour, forward, icon, what) in [
+                            (&next, true, kit::Icon::ChevronRight, "Next"),
+                            (&previous, false, kit::Icon::ChevronLeft, "Previous"),
+                        ] {
+                            if let Some(neighbour) = neighbour
+                                && kit::icon_button(ui, icon, &format!("{what}: {neighbour}"))
+                                    .clicked()
+                            {
+                                step = Some(forward);
+                            }
                         }
                         if ui
                             .add(
@@ -2626,30 +2691,8 @@ impl Manager {
                 });
                 ui.add_space(4.0);
                 let (row_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, row.y), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(width, picture.y), egui::Sense::hover());
                 let area = egui::Rect::from_center_size(row_rect.center(), picture);
-                // Previous / next: flat buttons over the dimmed backdrop, just
-                // outside the panel, level with the picture's middle. Not allocated,
-                // so the panel keeps its size. Hidden when nothing else runs.
-                let margin = egui::Margin::same(theme::FOCUS_MARGIN);
-                let nav_size = egui::vec2(NAV_WIDTH, NAV_HEIGHT.min(picture.y));
-                let middle = area.center().y;
-                for (neighbour, forward) in [(&previous, false), (&next, true)] {
-                    let Some(neighbour) = neighbour else { continue };
-                    let x = if forward {
-                        row_rect.right() + f32::from(margin.right) + NAV_GAP + NAV_WIDTH / 2.0
-                    } else {
-                        row_rect.left() - f32::from(margin.left) - NAV_GAP - NAV_WIDTH / 2.0
-                    };
-                    let rect = egui::Rect::from_center_size(egui::pos2(x, middle), nav_size);
-                    let what = if forward { "Next" } else { "Previous" };
-                    if step_button(ui, rect, forward)
-                        .on_hover_text(format!("{what}: {neighbour}"))
-                        .clicked()
-                    {
-                        step = Some(forward);
-                    }
-                }
                 let gpu = self.screen.as_ref().filter(|g| g.shows(&focus.name));
                 match (&focus.live, gpu) {
                     (Some(_), Some(gpu)) => {
@@ -2792,6 +2835,7 @@ impl eframe::App for Manager {
         self.sync_reading();
         self.focus_view(&ctx);
         self.join_server_dialog(&ctx);
+        self.custom_size_dialog(&ctx);
         self.passwords_window(&ctx);
         self.add_window(&ctx, frame);
         self.setup_window(&ctx, frame);
@@ -2803,47 +2847,6 @@ impl eframe::App for Manager {
             client.frame_mark();
         }
     }
-}
-
-/// The button at `rect`, beside the open view, that steps to the next running
-/// instance (`forward`: ›) or the previous one (‹).
-fn step_button(ui: &mut egui::Ui, rect: egui::Rect, forward: bool) -> egui::Response {
-    use egui::{Stroke, StrokeKind, pos2, vec2};
-
-    let id = egui::Id::unique(("step", forward));
-    let response = ui
-        .interact(rect, id, egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    // Eased, so hover fades rather than snaps.
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(id, response.hovered(), 0.12);
-    let fill = if response.is_pointer_button_down_on() {
-        theme::SURFACE
-    } else {
-        theme::SURFACE_2.lerp_to_gamma(theme::SURFACE_3, hover)
-    };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        theme::RADIUS_LG,
-        fill,
-        Stroke::new(1.0, theme::BORDER_STRONG),
-        StrokeKind::Inside,
-    );
-    let half = vec2(5.0, 10.0);
-    let c = rect.center();
-    let tip = if forward { half.x } else { -half.x };
-    let colour = theme::TEXT_BODY.lerp_to_gamma(theme::TEXT, hover);
-    painter.add(egui::Shape::line(
-        vec![
-            pos2(c.x - tip, c.y - half.y),
-            pos2(c.x + tip, c.y),
-            pos2(c.x - tip, c.y + half.y),
-        ],
-        Stroke::new(2.0, colour),
-    ));
-    response
 }
 
 #[cfg(test)]
@@ -2935,6 +2938,31 @@ mod tests {
         assert!(indent <= (1001.0 - 640.0) / 2.0);
         // Never negative when the grid is wider than the room.
         assert_eq!(centring_indent(500.0, 1, 640.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn previews_keep_an_unusual_shape() {
+        let cell = egui::vec2(320.0, 180.0);
+        for offered in nim_core::view::RESOLUTIONS {
+            let screen = egui::vec2(offered.width.into(), offered.height.into());
+            assert_eq!(preview_size(screen, cell), cell, "{}", offered.label());
+        }
+        let size = |w, h| preview_size(egui::vec2(w, h), cell);
+        assert_eq!(size(800.0, 600.0), egui::vec2(240.0, 180.0));
+        assert_eq!(size(1920.0, 540.0), egui::vec2(320.0, 90.0));
+        assert_eq!(size(0.0, 0.0), cell);
+    }
+
+    #[test]
+    fn the_open_picture_takes_the_windows_width() {
+        // The default resolution, in the window at 100, 125 and 150 %.
+        for (ppp, wide) in [(1.0, 1192.0), (1.25, 1202.0), (1.5, 1212.0)] {
+            let room = focus_room(window_size(ppp)) * ppp;
+            let size = fit(egui::vec2(1366.0, 768.0), room);
+            assert!((size.x - wide).abs() < 1.0, "{ppp}: {size}");
+            assert!(size.y <= room.y);
+            assert!((size.x / size.y - 1366.0 / 768.0).abs() < 0.001);
+        }
     }
 
     #[test]

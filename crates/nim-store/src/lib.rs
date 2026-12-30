@@ -332,6 +332,10 @@ pub struct InstanceConfig {
     /// Whether Roblox's saved sign-in was written there.
     #[serde(default)]
     pub roblox_signed_in: bool,
+    /// Whether the person left Roblox out after its installer failed: nothing is
+    /// installed until they ask for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roblox_skipped: bool,
     /// Read only, from protocols 28 to 31: the instance was added to sign in to
     /// Roblox inside its session, which NIM no longer does. Such an instance has
     /// a launcher and no account; it is never written again.
@@ -670,6 +674,7 @@ mod tests {
                 roblox_user: Some(42),
                 roblox_installed: true,
                 roblox_signed_in: true,
+                roblox_skipped: true,
                 roblox_sign_in: false,
                 windows_tuned: 7,
                 roblox_tuned: 9,

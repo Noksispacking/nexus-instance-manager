@@ -37,8 +37,8 @@ The setup wizard checks your PC and estimates how many instances fit.
 ### What it changes on your PC
 
 - Before anything else, a first install makes a Windows System Restore point, so that you
-  can go back. If System Protection is off for the Windows drive, it is turned on for this.
-  If Windows can't make a restore point, nothing is installed.
+  can go back. If System Protection is off for the Windows drive, the installer asks
+  you to turn it on first.
 - It installs a Windows service and creates a local Windows account, `nim-<name>`, for each
   instance.
 - It turns Remote Desktop on, with TLS and Network Level Authentication required.
@@ -132,7 +132,7 @@ You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the C+
 
 This builds the programs, installs them and opens the manager.
 
-With [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`),
+With [Inno Setup 7](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup.7`),
 it also makes the installer, `Nexus-Setup.exe`, in `dist`. To make only the installer and
 install nothing, run `.\build.ps1 -NoInstall`.
 

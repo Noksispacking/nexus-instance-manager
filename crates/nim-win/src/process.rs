@@ -95,6 +95,99 @@ impl Running {
     }
 }
 
+/// This process and every one it starts from now on, with all that those start. It
+/// limits nothing and ends nothing by itself.
+pub struct Family(crate::handles::OwnedHandle);
+
+impl Family {
+    /// # Errors
+    ///
+    /// When Windows makes no job object, or does not put this process in it.
+    pub fn of_this_process() -> Result<Self> {
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: plain calls; `OwnedHandle` closes the job's handle, and
+        // GetCurrentProcess returns a pseudo-handle that needs no closing.
+        unsafe {
+            let job = crate::handles::OwnedHandle::new(CreateJobObjectW(None, None)?);
+            AssignProcessToJobObject(job.raw(), GetCurrentProcess())?;
+            Ok(Self(job))
+        }
+    }
+
+    /// Ends the family's processes, this one excepted, that run a program called
+    /// `name` (`RobloxPlayerBeta.exe`, case ignored), waits a moment for each to be
+    /// gone, and returns how many it ended.
+    ///
+    /// # Errors
+    ///
+    /// When the family cannot be listed; a process that cannot be ended is passed over.
+    pub fn end(&self, name: &str) -> Result<usize> {
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            TerminateProcess, WaitForSingleObject,
+        };
+        const GONE_WITHIN_MS: u32 = 5_000;
+        let mut ended = 0;
+        for pid in self.pids()? {
+            if pid == std::process::id() {
+                continue;
+            }
+            // SAFETY: plain calls on a handle that `OwnedHandle` closes; `ours` is a
+            // valid local.
+            unsafe {
+                let access =
+                    PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+                let Ok(process) = OpenProcess(access, false, pid) else {
+                    continue;
+                };
+                let process = crate::handles::OwnedHandle::new(process);
+                // Asked now that it is open: its id may have been another's before.
+                let mut ours = windows::core::BOOL::default();
+                let wanted = IsProcessInJob(process.raw(), Some(self.0.raw()), &mut ours).is_ok()
+                    && ours.as_bool()
+                    && image_path(pid).is_ok_and(|exe| {
+                        exe.file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    });
+                if wanted && TerminateProcess(process.raw(), 1).is_ok() {
+                    WaitForSingleObject(process.raw(), GONE_WITHIN_MS);
+                    ended += 1;
+                }
+            }
+        }
+        Ok(ended)
+    }
+
+    fn pids(&self) -> Result<Vec<u32>> {
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+        // Two counts, then the ids. Far more than an installer starts.
+        const MOST: usize = 1024;
+        const HEAD: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        const { assert!(HEAD == size_of::<usize>()) };
+        let mut list = vec![0usize; 1 + MOST];
+        // SAFETY: the buffer is as long as the size given and aligned for the list,
+        // whose ids start one `usize` in.
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.0.raw()),
+                JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(),
+                (list.len() * size_of::<usize>()) as u32,
+                None,
+            )?;
+        }
+        // The rest of the buffer stayed zero.
+        Ok(list[1..]
+            .iter()
+            .filter(|&&pid| pid != 0)
+            .map(|&pid| pid as u32)
+            .collect())
+    }
+}
+
 /// Ends every process but this one and `except` whose program is directly in
 /// `folder`, and returns how many it ended. One that cannot be read or ended is
 /// passed over.
@@ -217,13 +310,12 @@ fn enable_debug_privilege() {
     }
 }
 
-/// The file names of the DLLs and programs loaded in process `pid`, lowercased
-/// (such as `termsrv.dll`).
+/// The full paths of the DLLs and programs loaded in process `pid`.
 ///
 /// # Errors
 ///
 /// When the process cannot be read (it ended, or this process lacks rights).
-pub fn module_names(pid: u32) -> Result<Vec<String>> {
+pub fn module_paths(pid: u32) -> Result<Vec<String>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -232,7 +324,7 @@ pub fn module_names(pid: u32) -> Result<Vec<String>> {
     enable_debug_privilege();
     let snapshot =
         unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)? };
-    let mut names = Vec::new();
+    let mut paths = Vec::new();
     let mut entry = MODULEENTRY32W {
         dwSize: size_of::<MODULEENTRY32W>() as u32,
         ..Default::default()
@@ -240,27 +332,70 @@ pub fn module_names(pid: u32) -> Result<Vec<String>> {
     let mut more = unsafe { Module32FirstW(snapshot, &mut entry) };
     while more.is_ok() {
         let len = entry
-            .szModule
+            .szExePath
             .iter()
             .position(|&c| c == 0)
-            .unwrap_or(entry.szModule.len());
-        names.push(String::from_utf16_lossy(&entry.szModule[..len]).to_lowercase());
+            .unwrap_or(entry.szExePath.len());
+        paths.push(String::from_utf16_lossy(&entry.szExePath[..len]));
         more = unsafe { Module32NextW(snapshot, &mut entry) };
     }
     let _ = unsafe { CloseHandle(snapshot) };
-    Ok(names)
+    Ok(paths)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+
+    /// The one a started program started (as Roblox's installer starts Roblox) is
+    /// ended; the same program started before, and another program, are not.
     #[test]
-    fn module_names_include_this_program() {
-        let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_string_lossy().to_lowercase();
-        assert!(
-            super::module_names(std::process::id())
+    fn a_family_ends_only_what_it_started() {
+        let folder = std::env::temp_dir().join(format!("nim-family-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let ping = r"C:\Windows\System32\ping.exe";
+        let player = folder.join("NimTestPlayer.exe");
+        std::fs::copy(ping, &player).unwrap();
+        let start = |program: &std::path::Path| {
+            Command::new(program)
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
                 .unwrap()
-                .contains(&name)
+        };
+        let mut before = start(&player);
+        let family = super::Family::of_this_process().unwrap();
+        let mut other = start(std::path::Path::new(ping));
+        // Ends at once, its own child running on.
+        let launcher = Command::new("cmd.exe")
+            .args(["/c", "start", "/b", ""])
+            .arg(&player)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(launcher.success());
+
+        assert_eq!(family.end("nimtestplayer.exe").unwrap(), 1);
+        assert_eq!(family.end("nimtestplayer.exe").unwrap(), 0);
+        assert!(before.try_wait().unwrap().is_none(), "started before");
+        assert!(other.try_wait().unwrap().is_none(), "another program");
+        for child in [&mut before, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn module_paths_include_this_program() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_string_lossy();
+        assert!(
+            super::module_paths(std::process::id())
+                .unwrap()
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&exe))
         );
     }
 

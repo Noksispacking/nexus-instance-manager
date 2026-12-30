@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    FindWindowW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::PCWSTR;
 
@@ -60,5 +60,14 @@ pub fn focus_window(title: &str) -> bool {
             let _ = ShowWindow(window, SW_RESTORE);
         }
         SetForegroundWindow(window).as_bool()
+    }
+}
+
+/// Whether a top-level window with this exact title is on screen, or minimised.
+pub fn window_shown(title: &str) -> bool {
+    let title = wide(title);
+    unsafe {
+        FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+            .is_ok_and(|window| IsWindowVisible(window).as_bool())
     }
 }

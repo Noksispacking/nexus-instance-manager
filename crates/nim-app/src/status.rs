@@ -135,6 +135,18 @@ pub fn roblox(setup: &SetupState) -> State {
             false,
             Some(error.clone()),
         ),
+        SetupState::InstallerFailed { error, .. } => (
+            "Installer failed".to_owned(),
+            Tone::Danger,
+            false,
+            Some(error.clone()),
+        ),
+        SetupState::Skipped => (
+            "Not installed".to_owned(),
+            Tone::Neutral,
+            false,
+            Some("You skipped installing Roblox: this is a plain Windows session".to_owned()),
+        ),
         under_way => (
             kit::capitalise(under_way.label().trim_end_matches('…')),
             Tone::Info,

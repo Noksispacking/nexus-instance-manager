@@ -275,6 +275,17 @@ impl Updates {
         }
     }
 
+    /// Deletes the program that showed the last update, once its window is closed.
+    fn remove_window(&self) {
+        // The installer is about to start it.
+        if matches!(self.status().state, UpdateState::Installing { .. }) {
+            return;
+        }
+        if let Ok(window) = crate::serve::installed_program(paths::UPDATE_WINDOW_EXE) {
+            let _ = fs::remove_file(window);
+        }
+    }
+
     /// The newest release for this version, if there is one.
     fn find(&self) -> Result<Option<Release>, String> {
         let mut response = self
@@ -534,6 +545,7 @@ impl Updates {
             if stop.is_set() {
                 return;
             }
+            self.remove_window();
             if asked {
                 self.check();
             }

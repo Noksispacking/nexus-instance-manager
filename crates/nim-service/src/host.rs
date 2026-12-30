@@ -178,6 +178,9 @@ pub fn rdp_patch_info() -> RdpPatchInfo {
         off: !patch_on(),
         given_up: last.as_ref().is_some_and(|l| l.given_up(&patch_versions())),
         last,
+        wrapper: (status.state == nim_rdp_patch::State::Foreign)
+            .then_some(status.service_dll)
+            .flatten(),
     }
 }
 
@@ -227,7 +230,8 @@ pub fn turn_rdp_patch(
     }
 }
 
-/// The person asks for the patch: tried whatever failed before.
+/// The person asks for the patch: tried whatever failed before, and in the place of
+/// another program's wrapper.
 ///
 /// # Errors
 ///
@@ -338,7 +342,8 @@ pub fn sessions_refused() -> Option<String> {
 }
 
 /// Keeps NIM's Remote Desktop patch (TermWrap) in place while the service
-/// runs, unless it is turned off (then it is removed) or NIM gave up on it. When the service starts (`force`) and
+/// runs, unless it is turned off (then it is removed), NIM gave up on it or another
+/// program's wrapper is in use. When the service starts (`force`) and
 /// TermWrap is not active, it is installed or repaired (an active TermWrap is
 /// left alone and nothing is restarted); later checks wait after a failed try.
 pub fn ensure_rdp_patch(force: bool, recorder: Option<&crate::history::Recorder>) {
@@ -367,7 +372,7 @@ pub fn ensure_rdp_patch(force: bool, recorder: Option<&crate::history::Recorder>
         }
         return;
     }
-    if !patch_repair_due(force) {
+    if left_to_the_person(&status, recorder) || !patch_repair_due(force) {
         return;
     }
     if !may_repair(&mut locked_repairs(), Instant::now()) {
@@ -375,6 +380,39 @@ pub fn ensure_rdp_patch(force: bool, recorder: Option<&crate::history::Recorder>
         return;
     }
     let _ = apply_rdp_patch(recorder);
+}
+
+/// Whether another program's wrapper is in use. NIM does not replace it by itself:
+/// that ends the sessions open through it. The checks ask the person to
+/// (`RdpPatchInfo::wrapper`). Logged once for each wrapper.
+fn left_to_the_person(
+    status: &nim_rdp_patch::Status,
+    recorder: Option<&crate::history::Recorder>,
+) -> bool {
+    static WARNED: Mutex<Option<String>> = Mutex::new(None);
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let dll = match (&status.state, &status.service_dll) {
+        (nim_rdp_patch::State::Foreign, Some(dll)) => dll,
+        _ => {
+            *warned = None;
+            return false;
+        }
+    };
+    if warned.as_ref() != Some(dll) {
+        let message = host::wrapper_warning(dll);
+        warn!("another Remote Desktop wrapper is in use: {message}");
+        if let Some(recorder) = recorder {
+            recorder.record(
+                nim_core::history::Event::new(
+                    crate::history::now_ms(),
+                    nim_core::history::EventKind::RdpPatch,
+                )
+                .detail(&message),
+            );
+        }
+        *warned = Some(dll.clone());
+    }
+    true
 }
 
 /// Whether a failed repair is due to be tried again: never within the backoff
@@ -438,6 +476,9 @@ pub fn heal_rdp_patch(
                 files_ok: true
             }
         ) {
+            continue;
+        }
+        if left_to_the_person(&status, recorder) {
             continue;
         }
         info!(
@@ -824,6 +865,27 @@ pub fn rdp_port() -> u16 {
         .and_then(|port| u16::try_from(port).ok())
         .filter(|&port| port != 0)
         .unwrap_or(DEFAULT_RDP_PORT)
+}
+
+/// The person asks for every problem to be fixed: the patch first, whatever failed
+/// before, unless another program's wrapper is in its place.
+///
+/// # Errors
+///
+/// As [`repair_rdp_patch`]; the other fixes are made all the same.
+pub fn fix_now(recorder: Option<&crate::history::Recorder>) -> Result<Option<String>, String> {
+    let facts = facts(0);
+    let unpatched = host::evaluate(&facts)
+        .iter()
+        .any(|c| c.id == CONCURRENT_SESSIONS && c.level == host::CheckLevel::Problem);
+    let patched = if unpatched && facts.rdp_patch.wrapper.is_none() {
+        repair_rdp_patch(recorder)
+    } else {
+        Ok(None)
+    };
+    // The patch is not tried twice: a failure has to wait here.
+    fix_all(recorder);
+    patched
 }
 
 /// Applies every fix that is currently possible. Settings enforced by Group Policy

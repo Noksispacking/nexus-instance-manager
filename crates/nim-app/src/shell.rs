@@ -137,6 +137,7 @@ impl Manager {
             && self.confirm.is_none()
             && self.passwords_window.is_none()
             && self.join_server.is_none()
+            && self.custom_size.is_none()
     }
 
     /// Ctrl+1 … Ctrl+4 open the sections, Ctrl+↑ and Ctrl+↓ step through the
@@ -593,9 +594,6 @@ impl Manager {
                 "Can't reach the Nexus Instance Manager service",
                 |ui| {
                     ui.add(egui::Label::new(RichText::new(e).color(theme::TEXT_BODY)).wrap());
-                    ui.label(kit::muted(
-                        "This keeps trying. Setup can install, start or repair the service.",
-                    ));
                     ui.add_space(theme::SPACE_1);
                     open_setup = kit::button(ui, Kind::Secondary, None, "Open setup").clicked();
                 },
@@ -612,12 +610,9 @@ impl Manager {
                 "Drawing without the graphics card",
                 |ui| {
                     ui.label(
-                    RichText::new(format!(
-                        "Previews run at up to {SOFTWARE_PREVIEW_FPS} fps. The manager restarts \
-                         on the graphics card by itself once it works again."
-                    ))
-                    .color(theme::TEXT_BODY),
-                );
+                        RichText::new(format!("Previews run at up to {SOFTWARE_PREVIEW_FPS} fps."))
+                            .color(theme::TEXT_BODY),
+                    );
                 },
             );
         }

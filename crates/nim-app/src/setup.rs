@@ -18,14 +18,15 @@ use nim_core::host::{CheckLevel, HostCheck};
 use nim_core::instance::{MAX_NAME_LEN, PASSWORD_POLICY, validate_name};
 use nim_core::protocol::{InstanceStatus, LinkStatus, NewRoblox, Request, ServiceInfo};
 use nim_core::roblox::{REFUSED, RobloxOptions, Secret, SetupState, SignIn};
-use nim_core::view::{NEW_INSTANCE_RESOLUTION, RESOLUTIONS, Resolution};
+use nim_core::view::NEW_INSTANCE_RESOLUTION;
 use nim_win::pc::PcFacts;
 use nim_win::scm::{self, RunState};
 
 use crate::backdrop::Backdrop;
 use crate::kit::{self, Icon, Kind, Tone};
-use crate::login::Login;
+use crate::login::{self, Login};
 use crate::passwords;
+use crate::resolution::Picker;
 use crate::{Pending, spawn};
 use crate::{logo, theme};
 
@@ -33,6 +34,8 @@ use crate::{logo, theme};
 const SIZE: egui::Vec2 = egui::vec2(980.0, 690.0);
 /// What stays free around it.
 const AROUND: f32 = 24.0;
+/// The same while the instances are made: Roblox's sign-in page gets all the room.
+const AROUND_MAKING: f32 = 12.0;
 /// The side panel, and in a window too narrow for that.
 const RAIL: f32 = 216.0;
 const RAIL_NARROW: f32 = 172.0;
@@ -141,6 +144,8 @@ pub struct State<'a> {
     pub loaded: bool,
     pub instances: &'a [InstanceStatus],
     pub checks: &'a [HostCheck],
+    /// The DLL of another program's Remote Desktop wrapper that is in use.
+    pub wrapper: Option<&'a str>,
     /// Setup was never finished or put off: it can be, from the welcome.
     pub first_run: bool,
 }
@@ -153,6 +158,8 @@ pub enum Outcome {
     /// Something that makes or reconnects sessions was asked for: the manager
     /// checks for Roblox (asking when it runs) and calls `Wizard::proceed`.
     Confirm(Ask),
+    /// What was chosen for an instance whose Roblox installer failed.
+    Act(crate::fleet::Act),
     /// The window was closed part way: what is under way goes on behind.
     Hide,
     /// Finished, or put off.
@@ -173,8 +180,8 @@ pub enum Ask {
 #[derive(Debug, Clone, Copy)]
 enum Asked {
     Create,
-    /// Install the service; `true` to restart it.
-    Service(bool),
+    /// Install the service.
+    Service(Install),
 }
 
 /// The service as the service control manager knows it.
@@ -238,9 +245,137 @@ pub fn service_installed() -> Option<bool> {
     scm::query(SERVICE_NAME).ok().map(|s| s.is_some())
 }
 
+/// Whether a step lets setup go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Open,
+    /// It is being looked at or fixed.
+    Working,
+    /// A problem to fix first; `anyway` once trying again did not fix it.
+    Blocked {
+        anyway: bool,
+    },
+}
+
+fn gate(problem: bool, working: bool, tried: bool) -> Gate {
+    match (working, problem) {
+        (true, _) => Gate::Working,
+        (false, false) => Gate::Open,
+        (false, true) => Gate::Blocked { anyway: tried },
+    }
+}
+
+/// What came of asking the service to fix Windows.
+struct Fixed {
+    error: Option<String>,
+    /// Whether a problem is left.
+    blocked: bool,
+}
+
+fn has_problem(checks: &[HostCheck]) -> bool {
+    checks.iter().any(|c| c.level == CheckLevel::Problem)
+}
+
+/// What the person chose where setup is blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choose {
+    Nothing,
+    TryAgain,
+    GoOn,
+}
+
+/// Why setup does not go on, with Try again (when `retry`) and, once that has not
+/// helped, Continue anyway.
+fn blocked_callout(
+    ui: &mut egui::Ui,
+    gate: Gate,
+    text: &str,
+    error: Option<&str>,
+    retry: bool,
+) -> Choose {
+    let mut choice = Choose::Nothing;
+    let anyway = match gate {
+        Gate::Open => return choice,
+        Gate::Working => {
+            kit::loading(ui, "Checking…");
+            return choice;
+        }
+        Gate::Blocked { anyway } => anyway,
+    };
+    let title = if anyway {
+        "This is still not fixed"
+    } else {
+        "Fix this before you continue"
+    };
+    kit::callout(ui, Tone::Danger, title, |ui| {
+        ui.label(RichText::new(text).color(theme::TEXT_BODY));
+        if let Some(e) = error {
+            ui.label(RichText::new(e).color(theme::DANGER));
+        }
+        ui.add_space(theme::SPACE_2);
+        ui.horizontal_wrapped(|ui| {
+            if retry && kit::button(ui, Kind::Primary, Some(Icon::Refresh), "Try again").clicked() {
+                choice = Choose::TryAgain;
+            }
+            if anyway && kit::button(ui, Kind::Ghost, None, "Continue anyway").clicked() {
+                tracing::warn!("setup: the person continues with a problem left");
+                choice = Choose::GoOn;
+            }
+        });
+    });
+    choice
+}
+
+/// How to install the service.
+#[derive(Debug, Clone, Copy)]
+struct Install {
+    restart: bool,
+    /// The person goes on without the System Restore point of a first install.
+    without_restore_point: bool,
+}
+
+/// Windows made no System Restore point: why, and what the person can do. Returns
+/// `Some(true)` to install without one, `Some(false)` to try again.
+fn restore_point_callout(ui: &mut egui::Ui, error: &str) -> Option<bool> {
+    use std::os::windows::process::CommandExt as _;
+    let mut choice = None;
+    let title = "Windows could not make a restore point";
+    kit::callout(ui, Tone::Warning, title, |ui| {
+        ui.label(RichText::new(error).color(theme::TEXT_BODY));
+        ui.add_space(theme::SPACE_2);
+        ui.horizontal_wrapped(|ui| {
+            if kit::button(ui, Kind::Primary, None, "Continue")
+                .on_hover_text("Tries to make the restore point again, then installs")
+                .clicked()
+            {
+                choice = Some(false);
+            }
+            if kit::button(ui, Kind::Secondary, None, "Open System Protection").clicked()
+                && let Err(e) = std::process::Command::new("cmd")
+                    .args(["/c", "start", "", "SystemPropertiesProtection.exe"])
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+            {
+                tracing::warn!("cannot open System Protection: {e}");
+            }
+            if kit::button(ui, Kind::Ghost, None, "Continue anyway")
+                .on_hover_text("Installs without a restore point")
+                .clicked()
+            {
+                choice = Some(true);
+            }
+        });
+    });
+    choice
+}
+
 /// Installs (or repairs, or starts) the service from the copy next to this
 /// manager, for this Windows user first, through one UAC prompt.
-fn install_service(restart: bool, owner: Option<isize>) -> Result<(), String> {
+fn install_service(install: Install, owner: Option<isize>) -> Result<(), String> {
+    let Install {
+        restart,
+        without_restore_point,
+    } = install;
     let exe = Probe::read()
         .exe
         .ok_or("nexus-instance-manager-service.exe is not in the manager's folder")?;
@@ -250,6 +385,10 @@ fn install_service(restart: bool, owner: Option<isize>) -> Result<(), String> {
     let mut parameters = format!("install --user {sid} --result \"{}\"", result.display());
     if restart {
         parameters.push_str(" --restart");
+    }
+    if without_restore_point {
+        tracing::warn!("installing without a System Restore point, as the person chose");
+        parameters.push_str(" --restore-point-made");
     }
     tracing::info!(exe = %exe.display(), restart, "installing the service (elevated)");
     let code = nim_win::elevate::run_elevated(&exe, &parameters, owner).map_err(|e| match e {
@@ -398,7 +537,7 @@ struct Plan {
     names: Vec<String>,
     accounts: Vec<Choice>,
     launcher: Option<String>,
-    resolution: Resolution,
+    resolution: Picker,
     password_mode: PasswordMode,
     shared_password: Secret,
     /// For `PasswordMode::Each`, in step with `names`.
@@ -409,13 +548,13 @@ struct Plan {
 impl Default for Plan {
     fn default() -> Self {
         Self {
-            count: 2,
+            count: 1,
             prefix: DEFAULT_PREFIX.into(),
             made_for: None,
             names: Vec::new(),
             accounts: Vec::new(),
             launcher: None,
-            resolution: NEW_INSTANCE_RESOLUTION,
+            resolution: Picker::new(NEW_INSTANCE_RESOLUTION),
             password_mode: PasswordMode::Automatic,
             shared_password: Secret::default(),
             own_passwords: Vec::new(),
@@ -474,7 +613,10 @@ impl Plan {
         if needs_launcher && self.launcher.is_none() {
             return Some("Choose what to install.".into());
         }
-        None
+        self.resolution
+            .resolution()
+            .err()
+            .map(|why| format!("Resolution: {why}"))
     }
 
     /// The password chosen for instance `i`; `None`: the service generates one.
@@ -514,6 +656,15 @@ pub struct Wizard {
     sleep_rx: Option<Receiver<Option<u32>>>,
     awake_rx: Option<Pending<()>>,
     awake_error: Option<String>,
+    /// The service is fixing what blocks this step, and what came of the last time.
+    fix_rx: Option<Receiver<Fixed>>,
+    fix_error: Option<String>,
+    /// Trying to fix Windows did not get rid of every problem: the person may go on.
+    fix_failed: bool,
+    /// The same for what is missing on this PC.
+    pc_failed: bool,
+    /// The PC is being looked at again because the person asked.
+    pc_again: bool,
 
     probe: Option<Probe>,
     probe_rx: Option<Receiver<Probe>>,
@@ -534,6 +685,11 @@ pub struct Wizard {
     login_used: bool,
     sending: Option<(usize, Pending<Option<String>>)>,
     refused: u32,
+    /// Creating the instance failed: nothing is taken from the page until the person
+    /// says to try again. Without that the same sign-in would only fail again.
+    halted: bool,
+    /// How many of `used` were handed over before the sign-in sent last.
+    used_before: usize,
     /// Sign-in values already handed to the service, never sent twice.
     used: Vec<String>,
     note: Option<(String, Color32)>,
@@ -561,6 +717,11 @@ impl Wizard {
             sleep_rx: Some(spawn(ctx, sleep_after)),
             awake_rx: None,
             awake_error: None,
+            fix_rx: None,
+            fix_error: None,
+            fix_failed: false,
+            pc_failed: false,
+            pc_again: false,
             probe: None,
             probe_rx: Some(spawn(ctx, Probe::read)),
             probed_at: Some(Instant::now()),
@@ -576,6 +737,8 @@ impl Wizard {
             login_used: false,
             sending: None,
             refused: 0,
+            halted: false,
+            used_before: 0,
             used: Vec::new(),
             note: None,
             asked: None,
@@ -624,7 +787,7 @@ impl Wizard {
 
     /// Whether a change is under way that closing would cut short.
     fn busy(&self) -> bool {
-        self.install_rx.is_some() || self.sending.is_some()
+        self.install_rx.is_some() || self.fix_rx.is_some() || self.sending.is_some()
     }
 
     /// Whether instances are being made, or a change is under way: what it does
@@ -708,7 +871,12 @@ impl Wizard {
             || Color32::from_black_alpha(160),
             |backdrop| backdrop.paint(ctx, shown),
         );
-        let size = SIZE.min(ctx.content_rect().size() - egui::Vec2::splat(AROUND * 2.0));
+        let room = ctx.content_rect().size();
+        let size = if self.making() {
+            room - egui::Vec2::splat(AROUND_MAKING * 2.0)
+        } else {
+            SIZE.min(room - egui::Vec2::splat(AROUND * 2.0))
+        };
         let mut hide = false;
         let modal = egui::Modal::new(egui::Id::unique("setup-wizard"))
             .frame(theme::dialog_frame(0))
@@ -743,6 +911,9 @@ impl Wizard {
             && let Ok(facts) = rx.try_recv()
         {
             tracing::info!(?facts, "setup: PC facts");
+            if std::mem::take(&mut self.pc_again) {
+                self.pc_failed = facts.webview2.is_none();
+            }
             self.pc = Some(facts);
             self.pc_rx = None;
         }
@@ -763,6 +934,14 @@ impl Wizard {
                 }
                 Err(e) => self.awake_error = Some(e),
             }
+        }
+        if let Some(rx) = &self.fix_rx
+            && let Ok(fixed) = rx.try_recv()
+        {
+            self.fix_rx = None;
+            self.fix_failed = fixed.blocked;
+            self.fix_error = fixed.error;
+            outcome = Outcome::Refresh;
         }
         if let Some(rx) = &self.probe_rx
             && let Ok(probe) = rx.try_recv()
@@ -992,17 +1171,19 @@ impl Wizard {
         window: &W,
         state: &State<'_>,
     ) -> Option<Outcome> {
-        let body = ui.available_height() - FOOTER;
+        // Nothing to go back or on to while the instances are made.
+        let footer = !self.making();
+        let body = ui.available_height() - if footer { FOOTER } else { 0.0 };
         let mut outcome = None;
         if self.approved {
             self.approved = false;
             match self.asked.take() {
                 Some(Asked::Create) => self.start_run(state),
-                Some(Asked::Service(restart)) => {
+                Some(Asked::Service(install)) => {
                     let owner = owner_window(window);
                     self.install_error = None;
                     self.install_rx =
-                        Some(spawn(ui.ctx(), move || install_service(restart, owner)));
+                        Some(spawn(ui.ctx(), move || install_service(install, owner)));
                 }
                 None => {}
             }
@@ -1020,9 +1201,13 @@ impl Wizard {
                 match self.step {
                     Step::Welcome => {
                         next_label = "Start setup".into();
-                        self.welcome(ui, state);
+                        Self::welcome(ui);
                     }
-                    Step::Pc => can_next = self.pc_page(ui),
+                    Step::Pc => {
+                        let (gate, anyway) = self.pc_page(ui);
+                        can_next = gate == Gate::Open;
+                        next = anyway;
+                    }
                     Step::Service => {
                         if let Some(o) = self.service_page(ui, window, state) {
                             outcome = Some(o);
@@ -1030,8 +1215,9 @@ impl Wizard {
                         can_next = state.service.is_ok() && self.install_rx.is_none();
                     }
                     Step::Windows => {
-                        can_next = state.service.is_ok();
-                        self.windows_page(ui, state);
+                        let (gate, anyway) = self.windows_page(ui, state);
+                        can_next = state.service.is_ok() && gate == Gate::Open;
+                        next = anyway && state.service.is_ok();
                     }
                     Step::Plan => {
                         can_next = self.plan_page(ui, state);
@@ -1054,11 +1240,16 @@ impl Wizard {
                     }
                     Step::Done => {
                         next_label = "Show the instances".into();
-                        self.done_page(ui, state);
+                        if let Some(act) = self.done_page(ui, state) {
+                            outcome = Some(Outcome::Act(act));
+                        }
                     }
                 }
             },
         );
+        if !footer {
+            return outcome;
+        }
         kit::divider(ui);
         ui.add_space(theme::SPACE_3);
         ui.horizontal(|ui| {
@@ -1080,7 +1271,7 @@ impl Wizard {
                 self.rows.clear();
                 self.plan = Plan {
                     launcher: self.plan.launcher.clone(),
-                    resolution: self.plan.resolution,
+                    resolution: self.plan.resolution.clone(),
                     ..Plan::default()
                 };
                 self.go(Step::Plan, ui.ctx(), state);
@@ -1140,14 +1331,7 @@ impl Wizard {
     // Welcome.
     // -----------------------------------------------------------------------
 
-    fn welcome(&self, ui: &mut egui::Ui, state: &State<'_>) {
-        ui.label(
-            RichText::new(
-                "An instance is a Windows session on this PC with its own Roblox account.",
-            )
-            .color(theme::TEXT_BODY),
-        );
-        ui.add_space(theme::SPACE_5);
+    fn welcome(ui: &mut egui::Ui) {
         for (icon, title) in [
             (Icon::Pc, "Get this PC ready"),
             (Icon::Overview, "Make the instances"),
@@ -1170,24 +1354,20 @@ impl Wizard {
             });
             ui.add_space(theme::SPACE_4);
         }
-        if state.service.is_ok() && !state.instances.is_empty() {
-            ui.add_space(theme::SPACE_3);
-            ui.label(kit::muted(
-                "The instances you already have stay as they are.",
-            ));
-        }
     }
 
     // -----------------------------------------------------------------------
     // Check this PC.
     // -----------------------------------------------------------------------
 
-    /// Returns whether setup can go on.
-    fn pc_page(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Returns whether setup can go on, and whether the person goes on anyway.
+    fn pc_page(&mut self, ui: &mut egui::Ui) -> (Gate, bool) {
         let Some(pc) = &self.pc else {
             kit::loading(ui, "Looking at this PC…");
-            return false;
+            return (Gate::Working, false);
         };
+        let gate = gate(pc.webview2.is_none(), self.pc_again, self.pc_failed);
+        let mut choice = Choose::Nothing;
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -1220,7 +1400,7 @@ impl Wizard {
                 match &pc.webview2 {
                     Some(version) => check_row(ui, Tone::Success, "WebView2", version, ""),
                     None => {
-                        check_row(ui, Tone::Danger, "WebView2", "not installed", "The Roblox sign-in page needs Microsoft's WebView2 Runtime. Install it, then come back to this step.");
+                        check_row(ui, Tone::Danger, "WebView2", "not installed", "The Roblox sign-in page needs Microsoft's WebView2 Runtime.");
                         ui.horizontal(|ui| {
                             ui.add_space(26.0);
                             ui.hyperlink_to("Download the WebView2 Runtime", WEBVIEW2_URL);
@@ -1237,8 +1417,20 @@ impl Wizard {
                     if low { "Low Disk Space: Please free up some disk space to ensure Nexus operates normally." } else { "" },
                 );
                 ui.add_space(theme::SPACE_3);
+                choice = blocked_callout(
+                    ui,
+                    gate,
+                    "Install the WebView2 Runtime with the link above, then try again. Without \
+                     it, Roblox's sign-in page cannot open.",
+                    None,
+                    true,
+                );
             });
-        true
+        if choice == Choose::TryAgain {
+            self.pc_again = true;
+            self.pc_rx = Some(spawn(ui.ctx(), nim_win::pc::facts));
+        }
+        (gate, choice == Choose::GoOn)
     }
 
     // -----------------------------------------------------------------------
@@ -1262,7 +1454,22 @@ impl Wizard {
         } else {
             kit::loading(ui, "Looking for the service…");
         }
-        if let Some(error) = &self.install_error {
+        let no_restore_point = self
+            .install_error
+            .as_ref()
+            .filter(|e| e.starts_with(nim_core::host::NO_RESTORE_POINT));
+        if let Some(error) = no_restore_point {
+            ui.add_space(theme::SPACE_3);
+            if let Some(without) = restore_point_callout(ui, error) {
+                self.asked = Some(Asked::Service(Install {
+                    restart: false,
+                    without_restore_point: without,
+                }));
+                return Some(Outcome::Confirm(Ask::Service {
+                    action: "Install the service".to_owned(),
+                }));
+            }
+        } else if let Some(error) = &self.install_error {
             ui.add_space(theme::SPACE_3);
             kit::callout(
                 ui,
@@ -1275,7 +1482,10 @@ impl Wizard {
         }
         let _ = window;
         if let Some((restart, action)) = install {
-            self.asked = Some(Asked::Service(restart));
+            self.asked = Some(Asked::Service(Install {
+                restart,
+                without_restore_point: false,
+            }));
             return Some(Outcome::Confirm(Ask::Service {
                 action: action.to_owned(),
             }));
@@ -1325,11 +1535,6 @@ impl Wizard {
                     return None;
                 }
                 status_line(ui, Tone::Neutral, "Not installed yet");
-                ui.label(kit::muted(
-                    "Windows makes a System Restore point first, so that you can go back. If \
-                     System Protection is off for the Windows drive, it is turned on. Without \
-                     a restore point, nothing is installed.",
-                ));
                 ui.add_space(theme::SPACE_3);
                 if kit::button(ui, Kind::Primary, Some(Icon::Plus), "Install the service").clicked()
                 {
@@ -1384,11 +1589,7 @@ impl Wizard {
                                     "Running, but not for this Windows account",
                                 );
                                 ui.add_space(theme::SPACE_2);
-                                ui.label(kit::muted(
-                                    "Everyone who signs in to this PC can use it, but not the \
-                                     Windows accounts of its instances. Open the manager \
-                                     outside the instance.",
-                                ));
+                                ui.label(kit::muted("Open the manager outside the instance."));
                             }
                             Err(e) if since.elapsed() >= CONNECT_GRACE && state.loaded => {
                                 status_line(
@@ -1399,7 +1600,7 @@ impl Wizard {
                                 ui.add_space(theme::SPACE_2);
                                 ui.label(RichText::new(e).color(theme::TEXT_BODY));
                                 ui.add_space(theme::SPACE_2);
-                                ui.label(kit::muted(format!("Repairing reinstalls it from this folder and restarts it. {reconnects}")));
+                                ui.label(kit::muted(reconnects));
                                 ui.add_space(theme::SPACE_3);
                                 if kit::button(
                                     ui,
@@ -1462,7 +1663,18 @@ impl Wizard {
     // Prepare Windows.
     // -----------------------------------------------------------------------
 
-    fn windows_page(&mut self, ui: &mut egui::Ui, state: &State<'_>) {
+    /// Returns whether setup can go on, and whether the person goes on anyway.
+    fn windows_page(&mut self, ui: &mut egui::Ui, state: &State<'_>) -> (Gate, bool) {
+        let gate = if state.checks.is_empty() {
+            Gate::Working
+        } else {
+            gate(
+                has_problem(state.checks),
+                self.fix_rx.is_some(),
+                self.fix_failed,
+            )
+        };
+        let mut choice = Choose::Nothing;
         // The Remote Desktop patch shows in the checks below ("Several Remote Desktop sessions at once").
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
@@ -1470,7 +1682,15 @@ impl Wizard {
                 if state.checks.is_empty() {
                     kit::loading(ui, "Asking the service…");
                 }
+                if let Some(dll) = state.wrapper {
+                    self.wrapper_callout(ui, dll);
+                    ui.add_space(theme::SPACE_3);
+                }
                 for check in state.checks {
+                    // The callout says it, and more.
+                    if state.wrapper.is_some() && check.id == nim_core::host::CONCURRENT_SESSIONS {
+                        continue;
+                    }
                     let tone = match check.level {
                         CheckLevel::Ok => Tone::Success,
                         CheckLevel::Advice => Tone::Warning,
@@ -1525,20 +1745,70 @@ impl Wizard {
                     Some(None) => {}
                 }
                 ui.add_space(theme::SPACE_3);
-                let problems = state.checks.iter().any(|c| c.level == CheckLevel::Problem);
-                if problems {
-                    kit::callout(ui, Tone::Warning, "You can go on", |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Instances may not sign in until the problems above are fixed. \
-                                 Settings set by Group Policy are changed in gpedit.msc; restart \
-                                 the PC if a fix does not take.",
-                            )
-                            .color(theme::TEXT_BODY),
-                        );
-                    });
-                }
+                // A wrapper has a button of its own: it is only replaced once closed.
+                let more = state.checks.iter().any(|c| {
+                    c.level == CheckLevel::Problem
+                        && (state.wrapper.is_none() || c.id != nim_core::host::CONCURRENT_SESSIONS)
+                });
+                choice = blocked_callout(
+                    ui,
+                    gate,
+                    "Instances cannot sign in until the problems above are fixed. Settings \
+                     set by Group Policy are changed in gpedit.msc. If a fix does not help, \
+                     restart the PC.",
+                    self.fix_error.as_deref(),
+                    more,
+                );
             });
+        if choice == Choose::TryAgain {
+            self.fix(ui.ctx(), nim_core::protocol::Request::FixHost);
+        }
+        (gate, choice == Choose::GoOn)
+    }
+
+    /// Asks the service to fix what blocks setup, then what is left.
+    fn fix(&mut self, ctx: &egui::Context, request: nim_core::protocol::Request) {
+        self.fix_error = None;
+        self.fix_rx = Some(spawn(ctx, move || {
+            let error = crate::service::change(request).err();
+            // Unknown counts as blocked: the person can still go on then.
+            let blocked = crate::service::snapshot(true)
+                .ok()
+                .and_then(|s| s.checks)
+                .is_none_or(|checks| has_problem(&checks));
+            tracing::info!(blocked, "setup: tried to fix Windows");
+            Fixed { error, blocked }
+        }));
+    }
+
+    /// Another program's Remote Desktop wrapper is in use: what to close, and NIM's
+    /// patch in its place once the person goes on.
+    fn wrapper_callout(&mut self, ui: &mut egui::Ui, dll: &str) {
+        let title = format!("{} is in use", nim_core::host::wrapper_name(dll));
+        kit::callout(ui, Tone::Danger, &title, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "It changes Remote Desktop in the same way as NIM ({dll}), and the two \
+                     cannot run together. Close all Remote Desktop sessions, and close or \
+                     uninstall the wrapper. Then continue: NIM's own patch takes its place \
+                     and Remote Desktop restarts.",
+                ))
+                .color(theme::TEXT_BODY),
+            );
+            ui.add_space(theme::SPACE_2);
+            if self.fix_rx.is_some() {
+                kit::loading(ui, "Working on it. This can take a few minutes…");
+            } else {
+                let label = if self.fix_failed {
+                    "Try again"
+                } else {
+                    "I closed them, continue"
+                };
+                if kit::button(ui, Kind::Primary, None, label).clicked() {
+                    self.fix(ui.ctx(), nim_core::protocol::Request::RepairRdpPatch);
+                }
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1625,15 +1895,9 @@ impl Wizard {
             ui.vertical(|ui| {
                 ui.set_width(column);
                 kit::field_label(ui, "Resolution");
-                kit::combo("setup-resolution")
-                    .selected_text(RichText::new(self.plan.resolution.label()).color(theme::TEXT))
-                    .width(column)
-                    .show_ui(ui, |ui| {
-                        for resolution in RESOLUTIONS {
-                            ui.selectable_value(&mut self.plan.resolution, resolution, resolution.label());
-                        }
-                    })
-                    .response
+                self.plan
+                    .resolution
+                    .show(ui, "setup-resolution", column)
                     .on_hover_text("What Windows and Roblox draw at. Smaller is cheaper; change it later per instance.");
             });
         });
@@ -1861,6 +2125,11 @@ impl Wizard {
             })
     }
 
+    /// Whether the instances are being made, sign-ins included.
+    fn making(&self) -> bool {
+        self.step == Step::Create && !self.all_settled()
+    }
+
     fn create_page<W: raw_window_handle::HasWindowHandle>(
         &mut self,
         ui: &mut egui::Ui,
@@ -1947,21 +2216,7 @@ impl Wizard {
                     Tone::Warning
                 },
                 &format!("{made} of {} instances created", self.rows.len()),
-                |ui| {
-                    if self
-                        .rows
-                        .iter()
-                        .any(|r| r.state == RowState::Done && r.choice == Choice::Later)
-                    {
-                        ui.label(
-                            RichText::new(
-                                "Where you skipped the sign-in, open the instance and sign in to \
-                                 Roblox there.",
-                            )
-                            .color(theme::TEXT_BODY),
-                        );
-                    }
-                },
+                |_| {},
             );
         } else {
             ui.add_space(theme::SPACE_4);
@@ -1988,6 +2243,7 @@ impl Wizard {
         match self.rows[i].choice {
             Choice::SignIn => {
                 self.rows[i].state = RowState::SigningIn;
+                self.halted = false;
                 self.refused = 0;
                 self.note = None;
                 if self.login_used
@@ -2025,7 +2281,7 @@ impl Wizard {
         let request = Request::AddInstance {
             name: row.name.clone(),
             roblox,
-            resolution: Some(self.plan.resolution),
+            resolution: self.plan.resolution.resolution().ok(),
             password: row.password.clone(),
         };
         row.state = RowState::Creating;
@@ -2101,15 +2357,12 @@ impl Wizard {
                     tracing::warn!(instance = row.name.as_str(), "setup: adding failed: {e}");
                     self.note = Some((
                         format!(
-                            "{e}. Sign in again on the page, or skip it to create the instance without an account."
+                            "{e}. Try again, or skip it to create the instance without an account."
                         ),
                         theme::DANGER,
                     ));
-                    self.refused = 0;
+                    self.halted = true;
                     row.state = RowState::SigningIn;
-                    if let Some(login) = &mut self.login {
-                        login.start_over();
-                    }
                 }
                 false
             }
@@ -2119,6 +2372,18 @@ impl Wizard {
                 false
             }
             (_, Ok(_)) => false,
+        }
+    }
+
+    /// After a failure that was not Roblox's refusal, say: takes the page's sign-in once
+    /// more, the same one included.
+    fn try_sign_in_again(&mut self) {
+        self.halted = false;
+        self.refused = 0;
+        self.note = None;
+        self.used.truncate(self.used_before);
+        if let Some(login) = &mut self.login {
+            login.start_over();
         }
     }
 
@@ -2167,11 +2432,16 @@ impl Wizard {
                 }
             });
         });
-        ui.label(kit::muted(
-            "Roblox's own page. NIM keeps the sign-in encrypted on this PC.",
-        ));
+        let mut again = false;
         if let Some((text, colour)) = &self.note {
-            ui.colored_label(*colour, text.as_str());
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(*colour, text.as_str());
+                again = self.halted
+                    && kit::button(ui, Kind::Secondary, Some(Icon::Refresh), "Try again").clicked();
+            });
+        }
+        if again {
+            self.try_sign_in_again();
         }
         ui.add_space(theme::SPACE_1);
         if skip {
@@ -2212,7 +2482,7 @@ impl Wizard {
                 egui::FontId::proportional(14.0),
                 theme::TEXT_MUTED,
             );
-            match Login::open(window, pixels) {
+            match Login::open(window, pixels, &ctx) {
                 Ok(login) => {
                     self.login = Some(Box::new(login));
                     self.login_used = false;
@@ -2228,7 +2498,8 @@ impl Wizard {
             return;
         };
         login.place(pixels);
-        if self.sending.is_some() {
+        login::show_trouble(ui, rect, login);
+        if self.sending.is_some() || self.halted {
             return;
         }
         let Some(cookies) = login.sign_in() else {
@@ -2247,6 +2518,7 @@ impl Wizard {
             instance = name.as_str(),
             "setup: signed in to Roblox; creating the instance"
         );
+        self.used_before = self.used.len();
         self.used
             .extend(fresh.iter().map(|c| c.expose().to_owned()));
         self.note = Some((
@@ -2269,7 +2541,7 @@ impl Wizard {
     // Finish.
     // -----------------------------------------------------------------------
 
-    fn done_page(&self, ui: &mut egui::Ui, state: &State<'_>) {
+    fn done_page(&self, ui: &mut egui::Ui, state: &State<'_>) -> Option<crate::fleet::Act> {
         let names: Vec<&str> = self
             .rows
             .iter()
@@ -2284,14 +2556,15 @@ impl Wizard {
         let ready = mine.iter().filter(|i| instance_ready(i)).count();
         if mine.is_empty() {
             ui.label(kit::muted("NIM is set up."));
-            return;
+            return None;
         }
         let all = ready == mine.len();
+        let mut act = None;
         ui.label(
             RichText::new(if all {
                 "Everything is ready."
             } else {
-                "The instances are signing in and installing Roblox. This takes a few minutes."
+                "The instances are signing in and installing Roblox."
             })
             .color(theme::TEXT_BODY),
         );
@@ -2313,13 +2586,15 @@ impl Wizard {
                         if let Some(user) = instance.roblox.as_ref().and_then(|r| r.user.as_ref()) {
                             ui.label(kit::muted(user.label()));
                         } else if instance.roblox.is_some() {
-                            ui.label(kit::muted("sign in to Roblox inside it"));
+                            ui.label(kit::muted("no account"));
                         }
                     });
+                    act = crate::fleet::installer_warning(ui, instance, false).or(act.take());
                     ui.add_space(theme::SPACE_1);
                 }
             });
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+        act
     }
 }
 
@@ -2338,10 +2613,12 @@ fn first_needed(state: &State<'_>) -> Step {
 
 fn instance_ready(instance: &InstanceStatus) -> bool {
     let connected = instance.link == LinkStatus::Connected;
-    let roblox = instance
-        .roblox
-        .as_ref()
-        .is_none_or(|r| matches!(r.setup, SetupState::Ready | SetupState::NoTemplate));
+    let roblox = instance.roblox.as_ref().is_none_or(|r| {
+        matches!(
+            r.setup,
+            SetupState::Ready | SetupState::NoTemplate | SetupState::Skipped
+        )
+    });
     connected && roblox
 }
 
@@ -2358,6 +2635,9 @@ fn instance_phase(instance: &InstanceStatus) -> (String, Tone, bool) {
         match &roblox.setup {
             SetupState::Failed { error } => {
                 return (format!("Setup failed: {error}"), Tone::Danger, false);
+            }
+            SetupState::InstallerFailed { .. } => {
+                return ("Installer failed".into(), Tone::Danger, false);
             }
             SetupState::Downloading | SetupState::Installing => {
                 return (sentence(roblox.setup.label()), Tone::Info, true);
@@ -2380,6 +2660,7 @@ fn instance_phase(instance: &InstanceStatus) -> (String, Tone, bool) {
             Some(SetupState::Waiting) => ("Signing in…".into(), Tone::Info, true),
             Some(SetupState::NoTemplate) => ("Not signed in".into(), Tone::Warning, false),
             Some(SetupState::Ready) => ("Ready".into(), Tone::Success, false),
+            Some(SetupState::Skipped) => ("Without Roblox".into(), Tone::Neutral, false),
             None => ("Running".into(), Tone::Success, false),
             Some(other) => (sentence(other.label()), Tone::Info, true),
         },
@@ -2434,6 +2715,57 @@ pub fn owner_window<W: raw_window_handle::HasWindowHandle>(window: &W) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_blocks_setup_until_it_was_tried_again() {
+        // The first time: only Try again.
+        assert_eq!(gate(true, false, false), Gate::Blocked { anyway: false });
+        assert_eq!(gate(true, true, false), Gate::Working);
+        // Tried, and still there.
+        assert_eq!(gate(true, false, true), Gate::Blocked { anyway: true });
+        // Fixed, whatever came before.
+        assert_eq!(gate(false, false, true), Gate::Open);
+        // Not while a fix is under way.
+        assert_eq!(gate(false, true, true), Gate::Working);
+    }
+
+    #[test]
+    fn what_a_fix_leaves_decides_whether_to_go_on_anyway() {
+        let ctx = egui::Context::default();
+        let mut wizard = Wizard::open(&ctx);
+        for blocked in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            wizard.fix_rx = Some(rx);
+            assert!(wizard.busy());
+            tx.send(Fixed {
+                error: blocked.then(|| "TermService stopped".to_owned()),
+                blocked,
+            })
+            .unwrap();
+            assert!(matches!(wizard.receive(&ctx), Outcome::Refresh));
+            assert_eq!(wizard.fix_failed, blocked);
+            assert_eq!(wizard.fix_error.is_some(), blocked);
+        }
+    }
+
+    #[test]
+    fn only_problems_block() {
+        let check = |level| HostCheck {
+            id: "x".into(),
+            title: "x".into(),
+            level,
+            detail: String::new(),
+            fixable: false,
+        };
+        assert!(!has_problem(&[
+            check(CheckLevel::Ok),
+            check(CheckLevel::Advice)
+        ]));
+        assert!(has_problem(&[
+            check(CheckLevel::Ok),
+            check(CheckLevel::Problem)
+        ]));
+    }
 
     #[test]
     fn names_skip_taken_ones_and_keep_edits() {
@@ -2514,10 +2846,45 @@ mod tests {
         assert_eq!(wizard.rows[1].state, RowState::SigningIn, "then the next");
     }
 
+    /// Windows Home users' logs show the same sign-in sent up to 207 times, about once
+    /// a second, each add failing with this.
+    #[test]
+    fn a_failed_add_waits_for_the_person() {
+        let ctx = egui::Context::default();
+        let mut wizard = Wizard::open(&ctx);
+        wizard.step = Step::Create;
+        wizard.rows.push(Row {
+            name: "roblox-1".into(),
+            choice: Choice::SignIn,
+            password: None,
+            state: RowState::Creating,
+            warning: None,
+        });
+        wizard.used = vec!["earlier".into(), "this one".into()];
+        wizard.used_before = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        wizard.sending = Some((0, rx));
+        tx.send(Err(
+            "No mapping between account names and security IDs was done. (0x80070534)".into(),
+        ))
+        .unwrap();
+
+        assert!(!wizard.receive_sent(&ctx));
+
+        assert!(wizard.halted, "nothing is sent again by itself");
+        assert!(wizard.sending.is_none());
+        wizard.try_sign_in_again();
+        assert!(!wizard.halted);
+        assert_eq!(wizard.used, ["earlier"], "the same sign-in may go again");
+    }
+
     #[test]
     fn passwords_are_automatic_unless_chosen() {
         let secret = |text: &str| Secret::new(text.to_owned());
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            count: 2,
+            ..Plan::default()
+        };
         plan.refresh_names(&[]);
         assert_eq!(plan.password(0), None);
         assert_eq!(plan.password_problem(), None);

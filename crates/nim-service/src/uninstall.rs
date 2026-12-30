@@ -355,6 +355,7 @@ fn remove(
             .left
             .push(format!("NIM's entry in Installed apps: {e}"));
     }
+    let _ = registry::delete_key(paths::UPDATE_PROGRESS_KEY);
     Ok(outcome)
 }
 

@@ -636,14 +636,8 @@ impl Manager {
                             ui.label(kit::muted("Reading the logs…"));
                         } else if self.activity.log.total() == 0 {
                             ui.label(kit::strong("Nothing logged yet"));
-                            ui.label(kit::muted(
-                                "Entries appear here as soon as they are written.",
-                            ));
                         } else {
                             ui.label(kit::strong("No entry matches"));
-                            ui.label(kit::muted(
-                                "Try fewer words, a lower level or all the logs.",
-                            ));
                         }
                     },
                 );
@@ -718,16 +712,12 @@ impl Manager {
                 .activity
                 .log
                 .since()
-                .map(|at| format!("From {}. ", logs::when(at, now_ms())))
+                .map(|at| format!("From {}", logs::when(at, now_ms())))
                 .unwrap_or_default();
             bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{since}Newest at the bottom."))
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    )
-                    .truncate(),
+                    egui::Label::new(RichText::new(since).size(11.5).color(theme::TEXT_MUTED))
+                        .truncate(),
                 );
             });
         });
