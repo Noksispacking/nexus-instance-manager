@@ -72,3 +72,14 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Test as on Windows Home
+        # This machine is Windows Server: the tests leave its Remote Desktop Users group
+        # out, as Windows Home has none, and sign in to it over Remote Desktop.
+        run: |
+          $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $server fDenyTSConnections 0
+          Set-ItemProperty "$server\WinStations\RDP-Tcp" fPromptForPassword 0
+          Start-Service TermService
+          cargo test --locked -p nim-win -p nim-service windows_home -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'the Windows Home tests failed' }

@@ -9,16 +9,21 @@ use eframe::egui;
 use nim_core::instance::{MAX_NAME_LEN, validate_name};
 use nim_core::protocol::{NewRoblox, Request};
 use nim_core::roblox::{REFUSED, RobloxOptions, SignIn};
-use nim_core::view::{NEW_INSTANCE_RESOLUTION, RESOLUTIONS, Resolution};
+use nim_core::view::NEW_INSTANCE_RESOLUTION;
 
 use crate::backdrop::Backdrop;
 use crate::kit::{self, Icon, Kind, Tone};
-use crate::login::Login;
+use crate::login::{self, Login};
+use crate::resolution::Picker;
 use crate::theme::{self, DANGER as RED, WARNING as AMBER};
 use crate::{Pending, spawn};
 
-/// The sign-in page's size, in points, when the window has room.
-const PAGE_SIZE: egui::Vec2 = egui::vec2(960.0, 700.0);
+/// What stays free around the sign-in dialog, and its margin inside, in points: the
+/// page gets the rest.
+const AROUND: f32 = 12.0;
+const MARGIN: i8 = 16;
+/// Room for a note under the page.
+const NOTE: f32 = 44.0;
 /// How many times a sign-in Roblox refuses is taken from the page again before
 /// the error is shown.
 const REFUSALS_AT_MOST: u32 = 3;
@@ -30,7 +35,11 @@ enum Account {
     /// Sign in on Roblox's page.
     New,
     Saved(u64),
+    /// Roblox is installed, with no account signed in.
+    Later,
 }
+
+const NO_SIGN_IN: &str = "No sign-in: Roblox without an account";
 
 /// What the new instance gets installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +62,9 @@ enum Stage {
         sending: Option<Pending<Option<String>>>,
         /// Sign-ins Roblox refused so far.
         refused: u32,
+        /// Adding failed: nothing is taken from the page until the person says to try
+        /// again. The page still holds the same sign-in, which would only fail again.
+        halted: bool,
         /// Shown above the page.
         note: Option<(String, egui::Color32)>,
     },
@@ -65,7 +77,7 @@ pub struct AddWindow {
     name_touched: bool,
     /// `None` until the service has said what it offers.
     install: Option<Install>,
-    resolution: Resolution,
+    resolution: Picker,
     /// The manager asked about Roblox closing and the person went ahead: the
     /// form's main action runs on the next frame.
     approved: bool,
@@ -106,7 +118,7 @@ impl AddWindow {
             name: String::new(),
             name_touched: false,
             install: None,
-            resolution: NEW_INSTANCE_RESOLUTION,
+            resolution: Picker::new(NEW_INSTANCE_RESOLUTION),
             approved: false,
             account: Account::New,
             options: None,
@@ -145,17 +157,19 @@ impl AddWindow {
                         error: None,
                         sending: None,
                         refused: 0,
+                        halted: false,
                         note: None,
                     };
                 }
                 Account::Saved(user_id) => return self.add(SignIn::Saved { user_id }),
+                Account::Later => return self.add(SignIn::Later),
             }
         }
         if signing_in {
             // The sign-in page is a window of its own laid over this one: no
             // backdrop click or Esc closes it, as both are easy to do by mistake.
             egui::Modal::new(egui::Id::unique("add-instance"))
-                .frame(theme::dialog_frame(24))
+                .frame(theme::dialog_frame(MARGIN))
                 .backdrop_color(dim)
                 .show(ctx, |ui| outcome = self.sign_in(ui, window));
             return outcome;
@@ -196,20 +210,12 @@ impl AddWindow {
         self.install != Some(Install::Nothing) && self.account == Account::New
     }
 
-    /// The title, the steps (when signing in on Roblox's page comes next), and
-    /// what happens.
-    fn heading(&self, ui: &mut egui::Ui, signing_in: bool) {
-        if signing_in {
-            ui.label(
-                egui::RichText::new("Add instance")
-                    .text_style(theme::section_style())
-                    .color(theme::TEXT),
-            );
-        }
+    /// The steps, when signing in on Roblox's page comes next.
+    fn heading(&self, ui: &mut egui::Ui) {
         if self.signs_in() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                step(ui, 1, "Details", !signing_in);
+                step(ui, 1, "Details", true);
                 let (line, _) =
                     ui.allocate_exact_size(egui::vec2(28.0, 20.0), egui::Sense::hover());
                 ui.painter().hline(
@@ -217,14 +223,14 @@ impl AddWindow {
                     line.center().y,
                     egui::Stroke::new(1.0, theme::BORDER_STRONG),
                 );
-                step(ui, 2, "Sign in to Roblox", signing_in);
+                step(ui, 2, "Sign in to Roblox", false);
             });
         }
         ui.add_space(theme::SPACE_1);
     }
 
     fn form(&mut self, ui: &mut egui::Ui, existing: &[String]) -> Outcome {
-        self.heading(ui, false);
+        self.heading(ui);
         ui.add_space(theme::SPACE_4);
         let options = match &self.options {
             None => {
@@ -279,14 +285,8 @@ impl AddWindow {
         ui.add_space(theme::SPACE_2);
 
         kit::field_label(ui, "Resolution");
-        kit::combo("add-resolution")
-            .selected_text(egui::RichText::new(self.resolution.label()).color(theme::TEXT))
-            .width(full)
-            .show_ui(ui, |ui| {
-                for resolution in RESOLUTIONS {
-                    ui.selectable_value(&mut self.resolution, resolution, resolution.label());
-                }
-            });
+        self.resolution.show(ui, "add-resolution", full);
+        let size_error = self.resolution.resolution().err();
         ui.add_space(theme::SPACE_2);
 
         kit::field_label(ui, "Install");
@@ -324,6 +324,7 @@ impl AddWindow {
                 .iter()
                 .find(|a| a.id == id)
                 .map_or_else(|| id.to_string(), |a| a.label()),
+            Account::Later => NO_SIGN_IN.to_string(),
         };
         // The choice is kept while off, for when a launcher is picked again.
         ui.add_enabled_ui(!nothing, |ui| {
@@ -339,6 +340,7 @@ impl AddWindow {
                             account.label(),
                         );
                     }
+                    ui.selectable_value(&mut self.account, Account::Later, NO_SIGN_IN);
                 });
         });
         if !nothing && let Account::Saved(_) = self.account {
@@ -348,7 +350,7 @@ impl AddWindow {
                     .size(12.5),
             );
         }
-        if !nothing && !options.template_ready {
+        if !nothing && self.account != Account::Later && !options.template_ready {
             ui.add_space(theme::SPACE_1);
             kit::callout(ui, Tone::Warning, "Roblox won't be signed in", |ui| {
                 ui.label(
@@ -360,7 +362,7 @@ impl AddWindow {
                 );
             });
         }
-        let ready = name_error.is_none() && self.install.is_some();
+        let ready = name_error.is_none() && size_error.is_none() && self.install.is_some();
         let submit = ready && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let mut outcome = Outcome::Open;
         kit::dialog_footer(ui, |ui| {
@@ -373,6 +375,7 @@ impl AddWindow {
                 .on_disabled_hover_text(
                     name_error
                         .clone()
+                        .or_else(|| size_error.clone())
                         .unwrap_or_else(|| "Choose what to install".to_owned()),
                 );
             if button.clicked() || submit {
@@ -405,11 +408,21 @@ impl AddWindow {
         window: &W,
     ) -> Outcome {
         let ctx = ui.ctx().clone();
-        let room = ctx.content_rect().size() * 0.9 - egui::vec2(32.0, 96.0);
-        let size = PAGE_SIZE.min(room).max(egui::vec2(320.0, 240.0));
+        let room =
+            ctx.content_rect().size() - egui::Vec2::splat(2.0 * (AROUND + f32::from(MARGIN)));
+        let width = room.x.max(320.0);
+        ui.set_width(width);
         let mut outcome = Outcome::Open;
         let mut back = false;
-        self.heading(ui, true);
+        let mut again = false;
+        let mut skip = false;
+        let sending = matches!(
+            &self.stage,
+            Stage::SignIn {
+                sending: Some(_),
+                ..
+            }
+        );
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!("Sign in to Roblox for {}", self.name))
@@ -423,13 +436,25 @@ impl AddWindow {
                 if kit::button(ui, Kind::Secondary, Some(Icon::ChevronLeft), "Back").clicked() {
                     back = true;
                 }
+                if kit::button_enabled(ui, !sending, Kind::Secondary, None, "Skip sign-in")
+                    .on_hover_text(
+                        "Creates this instance with Roblox installed, but no account signed in. \
+                         You can sign in to Roblox inside it later.",
+                    )
+                    .clicked()
+                {
+                    skip = true;
+                }
             });
         });
-        ui.label(kit::muted(
-            "Roblox's own page. NIM keeps the sign-in encrypted on this PC.",
-        ));
+        if skip {
+            return self.add(SignIn::Later);
+        }
         ui.add_space(theme::SPACE_1);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let noted = matches!(&self.stage, Stage::SignIn { note: Some(_), .. });
+        let below = if noted { NOTE } else { 0.0 };
+        let height = (room.y - ui.min_rect().height() - below).max(240.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let ppp = ctx.pixels_per_point();
         let pixels = egui::Rect::from_min_max(
             (rect.min.to_vec2() * ppp).to_pos2(),
@@ -442,6 +467,7 @@ impl AddWindow {
             error,
             sending,
             refused,
+            halted,
             note,
         } = &mut self.stage
         else {
@@ -458,7 +484,22 @@ impl AddWindow {
             egui::StrokeKind::Outside,
         );
         if let Some((text, colour)) = note {
-            ui.colored_label(*colour, text.as_str());
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(*colour, text.as_str());
+                if *halted
+                    && kit::button(ui, Kind::Secondary, Some(Icon::Refresh), "Try again").clicked()
+                {
+                    again = true;
+                }
+            });
+        }
+        if again {
+            *halted = false;
+            *refused = 0;
+            *note = None;
+            if let Some(page) = page {
+                page.start_over();
+            }
         }
         if let Some(error) = error {
             ui.painter().text(
@@ -476,13 +517,16 @@ impl AddWindow {
                 egui::FontId::proportional(14.0),
                 theme::TEXT_MUTED,
             );
-            match Login::open(window, pixels) {
+            match Login::open(window, pixels, &ctx) {
                 Ok(login) => *page = Some(Box::new(login)),
                 Err(e) => {
                     tracing::warn!("{e}");
                     *error = Some(e);
                 }
             }
+        }
+        if let Some(page) = page {
+            login::show_trouble(ui, rect, page);
         }
         ctx.request_repaint_after(LOOK_EVERY);
         if back {
@@ -527,18 +571,15 @@ impl AddWindow {
                 }
                 Err(e) => {
                     tracing::warn!("adding the instance failed: {e}");
-                    *note = Some((format!("{e}. Sign in again on the page, or go Back."), RED));
-                    *refused = 0;
-                    if let Some(page) = page {
-                        page.start_over();
-                    }
+                    *note = Some((e, RED));
+                    *halted = true;
                 }
             }
             return outcome;
         }
         let found = page.as_mut().and_then(|page| {
             page.place(pixels);
-            page.sign_in()
+            if *halted { None } else { page.sign_in() }
         });
         if let Some(mut cookies) = found
             && !cookies.is_empty()
@@ -565,11 +606,11 @@ impl AddWindow {
             return None;
         };
         let name = self.name.clone();
-        let resolution = self.resolution;
+        let resolution = self.resolution.resolution().ok();
         Some(move |sign_in| Request::AddInstance {
             name,
             roblox: Some(NewRoblox { launcher, sign_in }),
-            resolution: Some(resolution),
+            resolution,
             password: None,
         })
     }
@@ -593,7 +634,7 @@ impl AddWindow {
                 Request::AddInstance {
                     name: name.clone(),
                     roblox: None,
-                    resolution: Some(self.resolution),
+                    resolution: self.resolution.resolution().ok(),
                     password: None,
                 },
                 // The service starts new instances with Roblox by itself; this
@@ -704,7 +745,7 @@ mod tests {
             name: "plain-1".into(),
             name_touched: true,
             install: Some(install),
-            resolution: NEW_INSTANCE_RESOLUTION,
+            resolution: Picker::new(NEW_INSTANCE_RESOLUTION),
             approved: false,
             account,
             options: None,
@@ -716,7 +757,7 @@ mod tests {
 
     #[test]
     fn installing_nothing_turns_the_roblox_sign_in_off() {
-        for account in [Account::New, Account::Saved(7)] {
+        for account in [Account::New, Account::Saved(7), Account::Later] {
             let mut window = window(Install::Nothing, account);
             assert!(!window.signs_in());
             assert!(window.request_for_sign_in().is_none());
@@ -732,6 +773,23 @@ mod tests {
                 ] if added == "plain-1" && started == "plain-1"
             ));
         }
+    }
+
+    #[test]
+    fn roblox_can_be_installed_without_signing_in() {
+        let mut window = window(Install::Launcher("roblox".into()), Account::Later);
+        assert!(!window.signs_in(), "no sign-in page");
+        let Outcome::Add { name, requests } = window.add(SignIn::Later) else {
+            panic!("not added");
+        };
+        assert_eq!(name, "plain-1");
+        assert!(matches!(
+            requests.as_slice(),
+            [Request::AddInstance {
+                roblox: Some(NewRoblox { launcher, sign_in: SignIn::Later }),
+                ..
+            }] if launcher == "roblox"
+        ));
     }
 
     #[test]

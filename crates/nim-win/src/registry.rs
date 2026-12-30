@@ -4,14 +4,14 @@
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_NOTIFY, KEY_SET_VALUE, REG_BINARY,
     REG_DWORD, REG_EXPAND_SZ, REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
-    RegSetValueExW,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegNotifyChangeKeyValue,
+    RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{PCWSTR, Result};
@@ -82,6 +82,45 @@ fn read_string_in(base: HKEY, key: &str, value: &str) -> Option<String> {
         .ok()?;
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         Some(String::from_utf16_lossy(&data[..end]))
+    }
+}
+
+/// Reads binary data, or `None` if the key or value does not exist.
+///
+/// # Errors
+///
+/// When it exists but cannot be read.
+pub(crate) fn read_binary_in(base: HKEY, key: &str, value: &str) -> Result<Option<Vec<u8>>> {
+    let key = wide(key);
+    let value = wide(value);
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let mut bytes = data.len() as u32;
+        // SAFETY: the names are NUL-terminated, and `bytes` is the size of `data`; with
+        // none, Windows only says how much there is.
+        let status = unsafe {
+            RegGetValueW(
+                base,
+                PCWSTR(key.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_REG_BINARY,
+                None,
+                (!data.is_empty()).then_some(data.as_mut_ptr().cast()),
+                Some(&mut bytes as *mut u32),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_MORE_DATA {
+            status.ok()?;
+            if bytes as usize <= data.len() {
+                data.truncate(bytes as usize);
+                return Ok(Some(data));
+            }
+        }
+        // Grown, or changed since its size was asked.
+        data = vec![0u8; bytes as usize];
     }
 }
 
@@ -256,7 +295,13 @@ fn string_bytes(text: &str) -> Vec<u8> {
     wide(text).iter().flat_map(|c| c.to_le_bytes()).collect()
 }
 
-fn set(base: HKEY, key: &str, value: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<()> {
+pub(crate) fn set(
+    base: HKEY,
+    key: &str,
+    value: &str,
+    kind: REG_VALUE_TYPE,
+    data: &[u8],
+) -> Result<()> {
     let key = wide(key);
     let value = wide(value);
     let mut handle = HKEY::default();
@@ -279,7 +324,7 @@ fn set(base: HKEY, key: &str, value: &str, kind: REG_VALUE_TYPE, data: &[u8]) ->
     }
 }
 
-fn delete(base: HKEY, key: &str, value: &str) -> Result<()> {
+pub(crate) fn delete(base: HKEY, key: &str, value: &str) -> Result<()> {
     let key = wide(key);
     let value = wide(value);
     let status: WIN32_ERROR =
@@ -291,7 +336,7 @@ fn delete(base: HKEY, key: &str, value: &str) -> Result<()> {
     }
 }
 
-fn delete_tree(base: HKEY, key: &str) -> Result<()> {
+pub(crate) fn delete_tree(base: HKEY, key: &str) -> Result<()> {
     let key = wide(key);
     let status: WIN32_ERROR = unsafe { RegDeleteTreeW(base, PCWSTR(key.as_ptr())) };
     if status == ERROR_FILE_NOT_FOUND {

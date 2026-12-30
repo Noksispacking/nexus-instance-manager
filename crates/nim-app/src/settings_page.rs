@@ -412,13 +412,10 @@ impl Manager {
         }
         self.confirm = Some(Confirm::always(
             "Restart Roblox in every instance?",
-            vec![
-                format!(
-                    "Roblox closes in every running instance, then NIM sets it to {fps} fps. \
+            vec![format!(
+                "Roblox closes in every running instance, then NIM sets it to {fps} fps. \
                      Anyone playing there is disconnected; join again to play at the new rate."
-                ),
-                "No new session is made, so this PC's own desktop is not affected.".to_owned(),
-            ],
+            )],
             Icon::Refresh,
             "Restart Roblox",
             operation,
@@ -463,12 +460,12 @@ impl Manager {
             }
             if state.restart_windows {
                 ui.add_space(theme::SPACE_2);
-                kit::callout(ui, Tone::Warning, "Restart Windows to finish", |ui| {
-                    ui.label(
-                        RichText::new("The frame rate change applies after Windows restarts.")
-                            .color(theme::TEXT_BODY),
-                    );
-                });
+                kit::callout(
+                    ui,
+                    Tone::Warning,
+                    "Restart Windows to apply the frame rate",
+                    |_| {},
+                );
             }
             for problem in &state.problems {
                 ui.add_space(theme::SPACE_2);

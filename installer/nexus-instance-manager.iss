@@ -2,11 +2,13 @@
 ; runs by itself to update NIM (crates\nim-service\src\update.rs), with
 ;   /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLOWEDUSER=<SID>
 ;
-; Built by installer\package.ps1 -Installer (the Release workflow) with Inno Setup 6.
+; Built by installer\package.ps1 -Installer (the Release workflow) with Inno Setup 7, as a
+; 64-bit program.
 ; The installer
 ;   1. checks the PC (64-bit Windows 10 1809 or later, AVX2);
-;   2. on a first install, makes a System Restore point (restore-point.ps1), turning System
-;      Protection on if it is off; without a restore point it stops here;
+;   2. on a first install, waits for System Protection to be turned on if it is off, then
+;      makes a System Restore point (restore-point.ps1); if Windows cannot, it asks whether
+;      to go on (a silent install stops here);
 ;   3. downloads Microsoft's Visual C++ and WebView2 runtimes, only where missing;
 ;   4. closes a running version: the manager, the service and its capture agents;
 ;   5. puts the programs, licences, Start menu shortcut and "Installed apps" entry in
@@ -58,6 +60,8 @@ Uninstallable=no
 ; folder, which fails where that folder can't be written to. So installer\package.ps1 also
 ; marks the finished Nexus-Setup.exe as needing them, and Windows asks before it starts.
 PrivilegesRequired=admin
+; Setup is itself a 64-bit program, as everything it installs is.
+SetupArchitecture=x64
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.17763
@@ -125,40 +129,55 @@ const
   MarkerKey = 'Software\NexusInstanceManager-Setup';
   ServiceName = 'NexusInstanceManager';
   OldServiceName = 'HvdiService';
+  // How far an update is, for the window that shows it (crates\nim-app\src\update_window.rs).
+  ProgressKey = 'SOFTWARE\NexusInstanceManager\Update';
+  StageClosing = 1;
+  StageCopying = 2;
+  StageService = 3;
+  StageDone = 4;
+  StageFailed = 5;
 
 var
   Progress: TOutputMarqueeProgressWizardPage;
   Download: TDownloadWizardPage;
+  // Asks for System Protection to be turned on; shown only while it is off.
+  ProtectionPage: TWizardPage;
   // The user the service will answer, found by PrepareToInstall.
   AllowedSid: String;
   // The service Setup stopped, while nothing has started it again; '' when none.
   StoppedService: String;
   // Why the service could not be installed; '' when it was.
   ServiceError: String;
+  // Whether an update writes how far it is, and the last it wrote.
+  ShowsUpdate: Boolean;
+  UpdateStage, UpdatePercent: Integer;
   // Whether Setup runs with the account of the user who opened it.
   OpenedByOwnAccount: Boolean;
 
 function IsProcessorFeaturePresent(Feature: DWORD): DWORD;
   external 'IsProcessorFeaturePresent@kernel32.dll stdcall';
 
-// Setup is a 32-bit program, so a pointer that Windows returns fits a DWORD.
-function WTSQuerySessionInformation(Server, SessionId, InfoClass: DWORD; var Buffer, Bytes: DWORD): BOOL;
+function GetCurrentProcessId: DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+// Handles and the strings that Windows allocates are pointers: NativeUInt, never DWORD.
+function WTSQuerySessionInformation(Server: NativeUInt; SessionId, InfoClass: DWORD; var Buffer: NativeUInt; var Bytes: DWORD): BOOL;
   external 'WTSQuerySessionInformationW@wtsapi32.dll stdcall';
-procedure WTSFreeMemory(Memory: DWORD);
+procedure WTSFreeMemory(Memory: NativeUInt);
   external 'WTSFreeMemory@wtsapi32.dll stdcall';
 function LookupAccountName(System, Account, Sid: String; var SidSize: DWORD; Domain: String; var DomainSize, SidUse: DWORD): BOOL;
   external 'LookupAccountNameW@advapi32.dll stdcall';
-function ConvertSidToStringSid(Sid: String; var Text: DWORD): BOOL;
+function ConvertSidToStringSid(Sid: String; var Text: NativeUInt): BOOL;
   external 'ConvertSidToStringSidW@advapi32.dll stdcall';
-function LocalFree(Memory: DWORD): DWORD;
+function LocalFree(Memory: NativeUInt): NativeUInt;
   external 'LocalFree@kernel32.dll stdcall';
-function StringLength(Text: DWORD): Integer;
+function StringLength(Text: NativeUInt): Integer;
   external 'lstrlenW@kernel32.dll stdcall';
-function CopyString(Target: String; Source: DWORD): DWORD;
+function CopyString(Target: String; Source: NativeUInt): NativeUInt;
   external 'lstrcpyW@kernel32.dll stdcall';
 
 // Copies a string that Windows allocated, and frees it.
-function TakeString(Text: DWORD; FromWts: Boolean): String;
+function TakeString(Text: NativeUInt; FromWts: Boolean): String;
 begin
   SetLength(Result, StringLength(Text));
   if Result <> '' then
@@ -171,7 +190,8 @@ end;
 
 function SessionInformation(InfoClass: DWORD): String;
 var
-  Text, Bytes: DWORD;
+  Text: NativeUInt;
+  Bytes: DWORD;
 begin
   Result := '';
   if WTSQuerySessionInformation(0, WTS_CURRENT_SESSION, InfoClass, Text, Bytes) then
@@ -198,7 +218,7 @@ end;
 // Remote Desktop patch, use the Visual C++ runtime from System32.
 function HasVcRuntime: Boolean;
 begin
-  // System32 is the 64-bit one: Setup runs in 64-bit install mode.
+  // System32 is the 64-bit one: Setup is a 64-bit program.
   Result := FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
     FileExists(ExpandConstant('{sys}\vcruntime140_1.dll'));
 end;
@@ -224,8 +244,94 @@ begin
   Result := CanRunHere;
 end;
 
+// Whether some version of NIM is installed. OldServiceName: one from before the first public release.
+function IsInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName) or
+    RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + OldServiceName);
+end;
+
+{ ---- System Protection ---- }
+
+// Whether Windows can make restore points of its own drive. Test-Protection in
+// restore-point.ps1 does the same. Windows Server has none, and needs none.
+function ProtectionOn: Boolean;
+var
+  Version: TWindowsVersion;
+  Interval: Cardinal;
+  Drives, Current: String;
+begin
+  Result := True;
+  GetWindowsVersionEx(Version);
+  if Version.ProductType <> VER_NT_WORKSTATION then
+    exit;
+  Current := 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\';
+  if not RegQueryDWordValue(HKLM, Current + 'SystemRestore', 'RPSessionInterval', Interval) then
+    Interval := 2;
+  // The protected drives, as \\?\Volume{...}\:(C%3A).
+  if Interval = 0 then
+    Result := False
+  else if RegQueryMultiStringValue(HKLM, Current + 'SPP\Clients', '{09F7EDC5-294E-4180-AF6A-FB0E6A0E9513}', Drives) then
+    Result := Pos('(' + Uppercase(Copy(ExpandConstant('{sd}'), 1, 1)) + '%3A)', Uppercase(Drives)) > 0
+  else
+    Result := Interval = 1;
+end;
+
+procedure OpenProtection(Sender: TObject);
+var
+  Code: Integer;
+begin
+  // The 64-bit one: a 32-bit Setup opened the 32-bit one, which has no System Protection tab.
+  if not Exec(ExpandConstant('{sys}\SystemPropertiesProtection.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code) then
+    MsgBox('Windows could not open System Protection: ' + SysErrorMessage(Code) + '. Search Start for "Create a restore point" instead.', mbError, MB_OK);
+end;
+
+procedure CreateProtectionPage;
+var
+  Text: TNewStaticText;
+  Open: TNewButton;
+begin
+  ProtectionPage := CreateCustomPage(wpWelcome, 'System Protection is turned off',
+    'Windows cannot make a restore point until you turn it on.');
+  Text := TNewStaticText.Create(ProtectionPage);
+  Text.Parent := ProtectionPage.Surface;
+  Text.AutoSize := False;
+  Text.WordWrap := True;
+  Text.Width := ProtectionPage.SurfaceWidth;
+  Text.Caption :=
+    'Turn on System Protection for the Windows drive (' + ExpandConstant('{sd}') + '), then choose Continue.';
+  Text.AdjustHeight;
+
+  Open := TNewButton.Create(ProtectionPage);
+  Open.Parent := ProtectionPage.Surface;
+  Open.Top := Text.Top + Text.Height + ScaleY(16);
+  Open.Width := ScaleX(170);
+  Open.Height := WizardForm.NextButton.Height;
+  Open.Caption := 'Open System Protection';
+  Open.OnClick := @OpenProtection;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = ProtectionPage.ID) and (WizardSilent or IsInstalled or ProtectionOn);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID <> ProtectionPage.ID) or WizardSilent then
+    exit;
+  Result := ProtectionOn;
+  if Result then
+    Log('System Protection was turned on')
+  else
+    MsgBox('System Protection is still off for the Windows drive (' + ExpandConstant('{sd}') + ').' + #13#10#13#10 +
+      'Turn it on, then choose Continue.', mbInformation, MB_OK);
+end;
+
 procedure InitializeWizard;
 begin
+  CreateProtectionPage;
   Download := CreateDownloadPage('Downloading Microsoft runtimes',
     'Nexus Instance Manager needs these and this PC does not have them yet.', nil);
   Progress := CreateOutputMarqueeProgressPage('Installing Nexus Instance Manager',
@@ -307,7 +413,8 @@ end;
 function SessionUserSid: String;
 var
   Name, Domain, LookedUpDomain, Sid: String;
-  SidText, SidSize, DomainSize, SidUse: DWORD;
+  SidText: NativeUInt;
+  SidSize, DomainSize, SidUse: DWORD;
 begin
   Result := '';
   Name := SessionInformation(WTSUserName);
@@ -423,6 +530,75 @@ begin
     StoppedService := Name;
 end;
 
+{ ---- The window that shows an update ---- }
+
+procedure SetUpdateStage(Stage: Integer);
+begin
+  if not ShowsUpdate or (UpdateStage = Stage) then
+    exit;
+  UpdateStage := Stage;
+  RegWriteDWordValue(HKLM, ProgressKey, 'Stage', Stage);
+end;
+
+procedure UpdateFailed(const Error: String);
+begin
+  if not ShowsUpdate or (UpdateStage >= StageDone) then
+    exit;
+  RegWriteStringValue(HKLM, ProgressKey, 'Error', Error);
+  SetUpdateStage(StageFailed);
+end;
+
+// Opens a window that shows the update where the manager is open: Setup is silent and
+// about to close it. The window is a copy of the new manager, so that it also shows when
+// an older version starts the update. Under a name of its own, StopPrograms leaves it.
+// Whatever goes wrong here, the update goes on.
+procedure ShowUpdateWindow;
+var
+  Window: String;
+  Shown: Cardinal;
+  Code, Tries: Integer;
+begin
+  try
+    RegDeleteKeyIncludingSubkeys(HKLM, ProgressKey);
+    ShowsUpdate := RegWriteDWordValue(HKLM, ProgressKey, 'Percent', 0);
+    SetUpdateStage(StageClosing);
+    Window := ExpandConstant('{app}\nexus-update.exe');
+    // One from an update that failed.
+    if FileExists(Window) then
+      RunHidden('taskkill.exe', '/F /IM nexus-update.exe', Code);
+    ExtractTemporaryFile('nexus-instance-manager.exe');
+    // Not from Setup's folder, which only administrators can read. A program that just
+    // ended stays in use for a moment.
+    Tries := 0;
+    while not CopyFile(ExpandConstant('{tmp}\nexus-instance-manager.exe'), Window, False) do
+    begin
+      Tries := Tries + 1;
+      if Tries = 10 then
+      begin
+        Log('The update window could not be copied');
+        exit;
+      end;
+      Sleep(200);
+    end;
+    // Not waited for without end: a window that hangs must not hold up the update.
+    if not Exec(Window, '--show-update ' + IntToStr(GetCurrentProcessId), ExpandConstant('{app}'), SW_HIDE, ewNoWait, Code) then
+    begin
+      Log('The update window could not be started: ' + SysErrorMessage(Code));
+      exit;
+    end;
+    // It looks where the manager is open: that must not be closed before.
+    Tries := 0;
+    while (Tries < 100) and not RegQueryDWordValue(HKLM, ProgressKey, 'Shown', Shown) do
+    begin
+      Tries := Tries + 1;
+      Sleep(100);
+    end;
+    Log('The update window was started; waited ' + IntToStr(Tries * 100) + ' ms');
+  except
+    Log('The update window: ' + GetExceptionMessage);
+  end;
+end;
+
 // Closes the installed programs, so that they can be replaced. Returns '' or what
 // still runs. Instances stay signed in: the service only disconnects from them.
 function StopPrograms: String;
@@ -470,14 +646,8 @@ begin
     RestartService;
 end;
 
-// Whether some version of NIM is installed. OldServiceName: one from before the first public release.
-function IsInstalled: Boolean;
-begin
-  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + ServiceName) or
-    RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + OldServiceName);
-end;
-
-// Makes a System Restore point. Returns '' or why there is none.
+// Makes a System Restore point. Returns '' or why there is none. The script stops waiting
+// for Windows after five minutes.
 function MakeRestorePoint: String;
 var
   Script, ResultFile, Command: String;
@@ -514,6 +684,36 @@ begin
     end;
   finally
     Progress.Hide;
+  end;
+end;
+
+// Makes the restore point of a first install, or asks what to do without one. Returns ''
+// to go on, or why Setup stops: the person chose to, or it is silent.
+function RestorePointOrGoOn: String;
+begin
+  while True do
+  begin
+    Result := MakeRestorePoint;
+    if Result = '' then
+      exit;
+    if Copy(Result, Length(Result), 1) = '.' then
+      Delete(Result, Length(Result), 1);
+    Log('No System Restore point: ' + Result);
+    if WizardSilent then
+      exit;
+    case TaskDialogMsgBox('Windows could not make a restore point',
+      Result + '.' + #13#10#13#10 + 'A restore point lets you undo the changes to Windows. You can install without one.',
+      mbError, MB_YESNOCANCEL, ['Try again', 'Continue anyway'], 0) of
+      IDYES: Log('Trying the System Restore point again');
+      IDNO:
+        begin
+          Log('The person continues without a System Restore point');
+          Result := '';
+          exit;
+        end;
+    else
+      exit;
+    end;
   end;
 end;
 
@@ -563,11 +763,9 @@ begin
   // Before anything changes. Not in an update, which replaces NIM's own programs only.
   if not IsInstalled then
   begin
-    Error := MakeRestorePoint;
+    Error := RestorePointOrGoOn;
     if Error <> '' then
     begin
-      if Copy(Error, Length(Error), 1) = '.' then
-        Delete(Error, Length(Error), 1);
       Result := 'Nothing was installed, because Windows could not make a System Restore point first: ' + Error + '.' + #13#10#13#10 +
         'Search Start for "Create a restore point", turn protection on for the Windows drive, and try again.';
       exit;
@@ -600,23 +798,50 @@ begin
         'It will be installed anyway. Install WebView2 before you add an instance.', mbInformation, MB_OK, IDOK);
   end;
 
+  if WizardSilent and (UpdatedUserSid <> '') then
+    ShowUpdateWindow;
+
   // Last: nothing after it can stop Setup before the programs are replaced.
   Error := StopPrograms;
   if Error <> '' then
+  begin
     Result := 'Nexus Instance Manager could not be installed: ' + Error + '.';
+    UpdateFailed(Error + '.');
+  end;
+end;
+
+procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
+var
+  Percent: Integer;
+begin
+  if not ShowsUpdate or (MaxProgress <= 0) then
+    exit;
+  Percent := Round(100.0 * CurProgress / MaxProgress);
+  if Percent <> UpdatePercent then
+  begin
+    UpdatePercent := Percent;
+    RegWriteDWordValue(HKLM, ProgressKey, 'Percent', Percent);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    SetUpdateStage(StageCopying);
   if CurStep <> ssPostInstall then
     exit;
+  SetUpdateStage(StageService);
   ServiceError := InstallService;
   if ServiceError = '' then
-    StoppedService := ''
+  begin
+    StoppedService := '';
+    SetUpdateStage(StageDone);
+  end
   else
   begin
     Log('The service could not be installed: ' + ServiceError);
     RestartService;
+    UpdateFailed('The Windows service could not be installed: ' + ServiceError + '.');
     SuppressibleMsgBox('The programs are installed, but their Windows service is not: ' + ServiceError + '.' + #13#10#13#10 +
       'Open Nexus Instance Manager: its setup wizard can try again.', mbCriticalError, MB_OK, IDOK);
   end;
@@ -624,6 +849,11 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if CurPageID = ProtectionPage.ID then
+  begin
+    Log('System Protection is off for the Windows drive');
+    WizardForm.NextButton.Caption := 'Continue';
+  end;
   if (CurPageID = wpFinished) and (ServiceError <> '') then
     WizardForm.FinishedLabel.Caption := 'The programs are installed, but their Windows service is not: ' + ServiceError + '.' + #13#10#13#10 +
       'Open Nexus Instance Manager: its setup wizard can try again.';
@@ -642,6 +872,7 @@ end;
 procedure DeinitializeSetup;
 begin
   RestartService;
+  UpdateFailed('');
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -654,9 +885,8 @@ begin
       'Updating closes the manager and restarts the service: every instance reconnects.' + NewLine
   else
     Result := Result +
-      'First, Windows makes a System Restore point, so that you can go back. If System' + NewLine +
-      'Protection is off for the Windows drive, it is turned on. Without a restore point,' + NewLine +
-      'nothing is installed.' + NewLine + NewLine +
+      'First, Windows makes a System Restore point, so that you can go back. This can' + NewLine +
+      'take a few minutes.' + NewLine + NewLine +
       'The service turns on Remote Desktop on this PC and adds a patch (TermWrap) that' + NewLine +
       'lets Windows run several sessions at once. Remote Desktop Services restarts once.' + NewLine;
 end;

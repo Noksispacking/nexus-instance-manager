@@ -62,6 +62,22 @@ pub type Observer = Arc<dyn Fn(&str, LinkEvent<'_>) + Send + Sync>;
 /// Builds the target for each attempt, so secrets are read only when needed.
 pub type TargetSource = Box<dyn FnMut() -> Result<Target, LinkError> + Send>;
 
+/// Who has an instance's session, when its connection ended as if someone had
+/// taken it or signed it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionUse {
+    /// Still signed in, with nobody connected to it.
+    Free,
+    /// Someone is connected to it.
+    InUse,
+    /// Signed out.
+    Gone,
+}
+
+/// Looks at an instance's session; `None` when Windows cannot say now. Called on
+/// the connection's own thread; must not wait on the supervisor.
+pub type SessionLook = Arc<dyn Fn(&str) -> Option<SessionUse> + Send + Sync>;
+
 struct Entry {
     stop: Arc<StopFlag>,
     state: Arc<Mutex<LinkState>>,
@@ -85,6 +101,8 @@ pub struct Supervisor {
     stable_after: Duration,
     observer: Option<Observer>,
     gate: Option<Arc<dyn Gate>>,
+    look: Option<SessionLook>,
+    look_after: Duration,
     entries: Mutex<HashMap<String, Entry>>,
 }
 
@@ -101,6 +119,8 @@ impl Supervisor {
             stable_after: STABLE_AFTER,
             observer: None,
             gate: None,
+            look: None,
+            look_after: LOOK_AFTER,
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -120,6 +140,21 @@ impl Supervisor {
     /// Asks `gate` before each connection.
     pub fn with_gate(mut self, gate: Arc<dyn Gate>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Asks `look` before leaving alone a connection that ended as taken or signed
+    /// out. While Remote Desktop Services restarts, Windows gives those reasons for
+    /// sessions that are still signed in and that nobody took: those are
+    /// reconnected. Without a look, all are left alone.
+    pub fn with_session_look(mut self, look: SessionLook) -> Self {
+        self.look = Some(look);
+        self
+    }
+
+    /// How long to wait before that look.
+    pub fn with_look_after(mut self, look_after: Duration) -> Self {
+        self.look_after = look_after;
         self
     }
 
@@ -147,6 +182,8 @@ impl Supervisor {
             stable_after: self.stable_after,
             observer: self.observer.clone(),
             gate: self.gate.clone(),
+            look: self.look.clone(),
+            look_after: self.look_after,
         };
         let thread = thread::Builder::new()
             .name(format!("link-{key}"))
@@ -224,6 +261,11 @@ const MAX_DELAY: Duration = Duration::from_secs(60);
 /// sooner (a DWM crash loop, a session that signs straight out) keeps backing
 /// off, so no failure can reconnect every second.
 const STABLE_AFTER: Duration = Duration::from_secs(120);
+/// How long after a connection ended as taken or signed out its session is looked at:
+/// long enough for a real sign-out to finish.
+const LOOK_AFTER: Duration = Duration::from_secs(10);
+/// How many more times to look, each a tenth of that apart, while Windows cannot say.
+const LOOKS_MORE: u32 = 20;
 
 /// `base`, doubled for each attempt after the first, capped at `max`.
 fn backoff(base: Duration, max: Duration, attempt: u32) -> Duration {
@@ -242,6 +284,8 @@ struct Worker {
     stable_after: Duration,
     observer: Option<Observer>,
     gate: Option<Arc<dyn Gate>>,
+    look: Option<SessionLook>,
+    look_after: Duration,
 }
 
 impl Worker {
@@ -257,6 +301,31 @@ impl Worker {
 
     fn delay(&self, attempt: u32) -> Duration {
         backoff(self.base_delay, self.max_delay, attempt)
+    }
+
+    /// Whether the session is still signed in and nobody uses it, some time after its
+    /// connection ended as taken or signed out. `false` as well when Windows does
+    /// not say, or `stop` was set.
+    fn still_free(&self) -> bool {
+        let Some(look) = &self.look else {
+            return false;
+        };
+        let mut wait = self.look_after;
+        for _ in 0..=LOOKS_MORE {
+            if self.stop.wait_timeout(wait) {
+                return false;
+            }
+            if let Some(session) = look(&self.key) {
+                info!(
+                    instance = self.key.as_str(),
+                    ?session,
+                    "looked at the session Windows said was taken or signed out"
+                );
+                return session == SessionUse::Free;
+            }
+            wait = self.look_after / 10;
+        }
+        false
     }
 
     fn run(mut self) {
@@ -311,7 +380,17 @@ impl Worker {
                 .err()
                 .unwrap_or_else(|| LinkError::Transport("the connection ended".into()));
             let message = error.to_string();
-            if was_connected && error.holds() {
+            let holds = was_connected && error.holds();
+            if holds && self.look.is_some() {
+                self.set(LinkState::Retrying {
+                    attempt: attempt.saturating_add(1),
+                    error: message.clone(),
+                });
+            }
+            if holds && !self.still_free() {
+                if self.stop.is_set() {
+                    break;
+                }
                 warn!(
                     instance = self.key.as_str(),
                     "connection ended and is not taken back: {message}"
@@ -668,6 +747,70 @@ mod tests {
             }
             supervisor.stop("a");
         }
+    }
+
+    fn signed_out() -> LinkError {
+        LinkError::Ended {
+            why: Ended::LoggedOff,
+            detail: "logged off".into(),
+        }
+    }
+
+    #[test]
+    fn a_session_nobody_took_or_signed_out_is_reconnected() {
+        for why in [Ended::OtherConnection, Ended::LoggedOff] {
+            let error = LinkError::Ended {
+                why,
+                detail: "said so".into(),
+            };
+            let link = Arc::new(DropsAtOnce(AtomicU32::new(0), error));
+            // Windows cannot say at first, as while Remote Desktop Services starts.
+            let looks = AtomicU32::new(0);
+            let supervisor = fast(link.clone())
+                .with_look_after(Duration::from_millis(10))
+                .with_session_look(Arc::new(move |_| {
+                    (looks.fetch_add(1, Ordering::SeqCst) >= 2).then_some(SessionUse::Free)
+                }));
+            supervisor.start("a", target());
+            // Still backing off: no reason reconnects it for ever at full speed.
+            wait_for(
+                &supervisor,
+                "a",
+                |s| matches!(s, LinkState::Retrying { attempt, .. } if *attempt >= 3),
+            );
+            supervisor.stop("a");
+            assert!(link.0.load(Ordering::SeqCst) >= 2, "{why:?} left alone");
+        }
+    }
+
+    #[test]
+    fn a_session_in_use_signed_out_or_unknown_is_left_alone() {
+        for session in [Some(SessionUse::InUse), Some(SessionUse::Gone), None] {
+            let link = Arc::new(DropsAtOnce(AtomicU32::new(0), signed_out()));
+            let supervisor = fast(link.clone())
+                .with_look_after(Duration::from_millis(10))
+                .with_session_look(Arc::new(move |_| session));
+            supervisor.start("a", target());
+            wait_for(&supervisor, "a", |s| matches!(s, LinkState::Held { .. }));
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(link.0.load(Ordering::SeqCst), 1, "{session:?} reconnected");
+        }
+    }
+
+    #[test]
+    fn stopping_does_not_wait_for_the_look() {
+        let link = Arc::new(DropsAtOnce(AtomicU32::new(0), signed_out()));
+        let supervisor = fast(link.clone())
+            .with_look_after(Duration::from_secs(60))
+            .with_session_look(Arc::new(|_| Some(SessionUse::Free)));
+        supervisor.start("a", target());
+        wait_for(&supervisor, "a", |s| {
+            matches!(s, LinkState::Retrying { .. })
+        });
+        let started = Instant::now();
+        assert!(supervisor.stop("a"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(link.0.load(Ordering::SeqCst), 1);
     }
 
     /// Connects, then drops after the first connection; later attempts fail.

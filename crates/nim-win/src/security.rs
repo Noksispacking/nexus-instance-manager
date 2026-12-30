@@ -51,6 +51,18 @@ impl SecurityDescriptor {
         Ok(Self(descriptor))
     }
 
+    /// The whole descriptor, as the registry keeps one.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.0` is a valid self-relative descriptor of that length, alive as
+        // long as `self`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.0.0.cast(),
+                windows::Win32::Security::GetSecurityDescriptorLength(self.0) as usize,
+            )
+        }
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.0
     }

@@ -8,11 +8,19 @@
 //! asked, from inside, whether Roblox counts it as signed in
 //! (`users.roblox.com/v1/users/authenticated` with the page's own cookies), and the
 //! cookies are taken only once it says yes and they have not changed since.
+//!
+//! When Roblox's servers fail, the page is their bare error text, with nothing on
+//! it to press. A Roblox page that fails to load is therefore hidden and loaded
+//! again a few times ([`Reloads`]); after that the window says what is wrong, with
+//! a Try again button ([`show_trouble`]).
 
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use nim_core::roblox::{COOKIE_NAME, COOKIE_URL, LOGIN_URL, Secret, is_cookie};
+
+use crate::kit::{self, Icon, Kind};
+use crate::theme;
 
 /// How often the page's cookies are looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(400);
@@ -23,6 +31,13 @@ const ASK_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// they have stayed the same this long on a Roblox page that is not the sign-in
 /// page, as before the check existed.
 const SETTLED_AFTER: Duration = Duration::from_secs(8);
+/// How long to wait before each time a failed page is loaded again by itself; after
+/// the last one the person is asked.
+const RELOAD_AFTER: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 pub use imp::Login;
 
@@ -113,15 +128,21 @@ fn sign_in_values<'a>(
     values
 }
 
+/// Whether `url` is one of Roblox's pages.
+fn roblox_page(url: &str) -> bool {
+    url.strip_prefix("https://").is_some_and(|rest| {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        host == "roblox.com" || host.ends_with(".roblox.com")
+    })
+}
+
 /// Whether `url` is a Roblox page other than the sign-in page itself.
 fn signed_in_page(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let path = &rest[host.len()..];
-    (host == "roblox.com" || host.ends_with(".roblox.com"))
-        && !path.to_ascii_lowercase().starts_with("/login")
+    let path = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or("");
+    roblox_page(url) && !path.to_ascii_lowercase().starts_with("/login")
 }
 
 /// Whether `url` is a pop-up a Roblox sign-in method needs: Roblox's own pages,
@@ -135,10 +156,160 @@ fn sign_in_popup(url: &str) -> bool {
     under("roblox.com") || host == "accounts.google.com" || host == "appleid.apple.com"
 }
 
+/// Why a page did not load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Roblox's servers answered with an error (5xx).
+    Server(u16),
+    /// Nothing answered.
+    Unreachable,
+}
+
+/// What became of loading a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loaded {
+    Page,
+    Failed(Failure),
+}
+
+/// What a finished navigation means: its HTTP status (0 when there was no answer)
+/// and whether it ended because the connection failed. `None` when it says nothing
+/// about the page, like one stopped by the next.
+fn loaded(status: u16, no_connection: bool) -> Option<Loaded> {
+    match status {
+        500..=599 => Some(Loaded::Failed(Failure::Server(status))),
+        0 if no_connection => Some(Loaded::Failed(Failure::Unreachable)),
+        0 => None,
+        _ => Some(Loaded::Page),
+    }
+}
+
+/// A Roblox page that failed to load, and when it is loaded again.
+#[derive(Default)]
+struct Reloads {
+    failure: Option<Failure>,
+    /// How many times it was loaded again by itself.
+    done: usize,
+    /// When it is loaded again; `None` with a failure: under way, or given up.
+    due: Option<Instant>,
+    given_up: bool,
+}
+
+/// What the window shows in place of a page that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trouble {
+    pub failure: Failure,
+    /// It is not loaded again by itself any more.
+    pub given_up: bool,
+}
+
+impl Reloads {
+    fn loaded(&mut self, now: Instant, loaded: Loaded) {
+        match loaded {
+            Loaded::Page => *self = Self::default(),
+            Loaded::Failed(failure) => {
+                self.failure = Some(failure);
+                match RELOAD_AFTER.get(self.done) {
+                    Some(wait) => self.due = Some(now + *wait),
+                    None => {
+                        self.due = None;
+                        self.given_up = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether to load the page again now.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.due.is_some_and(|due| now >= due);
+        if due {
+            self.due = None;
+            self.done += 1;
+        }
+        due
+    }
+
+    /// The person asked: starts over, the failure shown until the page loads.
+    fn again(&mut self) {
+        *self = Self {
+            failure: self.failure,
+            ..Self::default()
+        };
+    }
+
+    fn trouble(&self) -> Option<Trouble> {
+        self.failure.map(|failure| Trouble {
+            failure,
+            given_up: self.given_up,
+        })
+    }
+}
+
+impl Trouble {
+    fn text(self) -> &'static str {
+        match (self.failure, self.given_up) {
+            (Failure::Server(_), false) => {
+                "Roblox's servers are having trouble. Loading the page again…"
+            }
+            (Failure::Unreachable, false) => "Cannot reach Roblox. Loading the page again…",
+            (Failure::Server(_), true) => {
+                "Roblox's servers are having trouble. Wait a moment, then try again."
+            }
+            (Failure::Unreachable, true) => {
+                "Cannot reach Roblox. Check this PC's internet connection, then try again."
+            }
+        }
+    }
+}
+
+/// Loads a failed page again when it is due and, while there is one, says so in
+/// `rect`, where the page is hidden meanwhile. Call it every frame.
+pub fn show_trouble(ui: &mut egui::Ui, rect: egui::Rect, login: &mut Login) {
+    let Some(trouble) = login.trouble() else {
+        return;
+    };
+    let area = egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2((rect.width() - 32.0).max(0.0), 80.0),
+    );
+    let mut again = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(trouble.text())
+                    .size(14.0)
+                    .color(if trouble.given_up {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+            );
+            if trouble.given_up {
+                ui.add_space(theme::SPACE_2);
+                again = kit::button(ui, Kind::Primary, Some(Icon::Refresh), "Try again").clicked();
+            }
+        });
+    });
+    if again {
+        login.load_again();
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use raw_window_handle::HasWindowHandle;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET, COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
+        ICoreWebView2NavigationCompletedEventArgs2,
+    };
+    use webview2_com::NavigationCompletedEventHandler;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
     use wry::dpi::{PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
 
@@ -148,10 +319,62 @@ mod imp {
         _context: WebContext,
         /// Where it is, in the window's pixels.
         placed: egui::Rect,
+        /// Whether the window wants it shown; it is hidden all the same while its
+        /// page has failed.
+        wanted: bool,
         visible: bool,
         looked: Instant,
         watch: Watch,
         answer: Answer,
+        /// What became of the last navigation, until looked at.
+        finished: Finished,
+        reloads: Reloads,
+    }
+
+    type Finished = std::sync::Arc<std::sync::Mutex<Option<Loaded>>>;
+
+    /// Keeps in `finished` what becomes of the page's navigations, and wakes the
+    /// window. Straight through WebView2: wry's page-load handler has no status.
+    #[allow(unsafe_code)]
+    fn watch_navigations(
+        webview: &WebView,
+        finished: Finished,
+        ctx: egui::Context,
+    ) -> windows_core::Result<()> {
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut status = 0;
+            let mut error = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            // SAFETY: COM calls on the event's own arguments.
+            unsafe {
+                args.WebErrorStatus(&mut error)?;
+                args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?
+                    .HttpStatusCode(&mut status)?;
+            }
+            let no_connection = [
+                COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+                COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
+                COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+                COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+                COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+                COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
+            ]
+            .contains(&error);
+            if let Some(what) = loaded(u16::try_from(status).unwrap_or(0), no_connection) {
+                *finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+                ctx.request_repaint();
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        // SAFETY: a COM call on this (the UI) thread's WebView2.
+        unsafe {
+            webview
+                .webview()
+                .add_NavigationCompleted(&handler, &mut token)
+        }
     }
 
     fn bounds(rect: egui::Rect) -> Rect {
@@ -168,7 +391,12 @@ mod imp {
 
     impl Login {
         /// Opens the sign-in page over `window` at `rect` (in the window's pixels).
-        pub fn open(window: &impl HasWindowHandle, rect: egui::Rect) -> Result<Self, String> {
+        /// `ctx` is woken when a page has loaded or failed.
+        pub fn open(
+            window: &impl HasWindowHandle,
+            rect: egui::Rect,
+            ctx: &egui::Context,
+        ) -> Result<Self, String> {
             // WebView2 keeps its browser files here; InPrivate keeps cookies in
             // memory only.
             let folder = nim_win::paths::user_data_dir()
@@ -209,15 +437,23 @@ mod imp {
                 })
                 .build_as_child(window)
                 .map_err(|e| format!("cannot open Roblox's sign-in page (WebView2): {e}"))?;
+            let finished = Finished::default();
+            // Without it the page still works; its errors are shown as they come.
+            if let Err(e) = watch_navigations(&webview, finished.clone(), ctx.clone()) {
+                tracing::warn!("cannot watch the sign-in page for errors: {e}");
+            }
             tracing::info!("Roblox sign-in page opened");
             Ok(Self {
                 webview,
                 _context: context,
                 placed: rect,
+                wanted: true,
                 visible: true,
                 looked: Instant::now(),
                 watch: Watch::default(),
                 answer,
+                finished,
+                reloads: Reloads::default(),
             })
         }
 
@@ -234,6 +470,12 @@ mod imp {
         /// Shows it or hides it, keeping the page as it is. Hidden, the keyboard is
         /// the manager's again.
         pub fn show(&mut self, visible: bool) {
+            self.wanted = visible;
+            self.show_or_hide();
+        }
+
+        fn show_or_hide(&mut self) {
+            let visible = self.wanted && self.reloads.trouble().is_none();
             if visible == self.visible {
                 return;
             }
@@ -243,6 +485,61 @@ mod imp {
             }
             if !visible && let Err(e) = self.webview.focus_parent() {
                 tracing::warn!("cannot take the keyboard from the sign-in page: {e}");
+            }
+        }
+
+        /// Follows the page: loads it again when it failed and that is due, and
+        /// hides it until it has loaded. What to show in its place meanwhile.
+        pub fn trouble(&mut self) -> Option<Trouble> {
+            let now = Instant::now();
+            let finished = self
+                .finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(what) = finished {
+                let url = self.webview.url().unwrap_or_default();
+                // Google's and Apple's pages are left as they are.
+                let what = if roblox_page(&url) {
+                    what
+                } else {
+                    Loaded::Page
+                };
+                self.reloads.loaded(now, what);
+                if let Loaded::Failed(failure) = what {
+                    // Only the host: the rest can carry a sign-in code.
+                    tracing::warn!(
+                        ?failure,
+                        host = crate::browser::host_of(&url),
+                        reloads = self.reloads.done,
+                        "sign-in page: a page did not load"
+                    );
+                }
+            }
+            if self.reloads.take_due(now) {
+                self.load();
+            }
+            self.show_or_hide();
+            self.reloads.trouble()
+        }
+
+        /// The person asked for the failed page again.
+        pub fn load_again(&mut self) {
+            self.reloads.again();
+            self.load();
+        }
+
+        /// Asks for the page's address anew. Not a reload, which would send again
+        /// what a form had sent.
+        fn load(&mut self) {
+            let url = self
+                .webview
+                .url()
+                .ok()
+                .filter(|url| roblox_page(url))
+                .unwrap_or_else(|| LOGIN_URL.to_owned());
+            if let Err(e) = self.webview.load_url(&url) {
+                tracing::warn!("cannot load the sign-in page again: {e}");
             }
         }
 
@@ -273,6 +570,8 @@ mod imp {
             if let Err(e) = self.webview.load_url(LOGIN_URL) {
                 tracing::warn!("cannot open the sign-in page again: {e}");
             }
+            *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.reloads = Reloads::default();
             self.start_over();
         }
 
@@ -322,7 +621,11 @@ mod imp {
     pub struct Login;
 
     impl Login {
-        pub fn open<W>(_window: &W, _rect: egui::Rect) -> Result<Self, String> {
+        pub fn open<W>(
+            _window: &W,
+            _rect: egui::Rect,
+            _ctx: &egui::Context,
+        ) -> Result<Self, String> {
             let _ = (LOGIN_URL, LOOK_EVERY, ASK_SCRIPT, Answer::default());
             Err("Roblox sign-in needs Windows".into())
         }
@@ -330,6 +633,19 @@ mod imp {
         pub fn place(&mut self, _rect: egui::Rect) {}
 
         pub fn show(&mut self, _visible: bool) {}
+
+        pub fn trouble(&mut self) -> Option<Trouble> {
+            let mut reloads = Reloads::default();
+            if let Some(what) = loaded(0, roblox_page("")) {
+                reloads.loaded(Instant::now(), what);
+            }
+            let _ = reloads.take_due(Instant::now());
+            reloads.trouble()
+        }
+
+        pub fn load_again(&mut self) {
+            Reloads::default().again();
+        }
 
         pub fn start_over(&mut self) {}
 
@@ -386,6 +702,52 @@ mod tests {
         assert!(!signed_in_page("https://accounts.google.com/o/oauth2"));
         assert!(!signed_in_page("https://evilroblox.com/home"));
         assert!(!signed_in_page("http://www.roblox.com/home"));
+    }
+
+    #[test]
+    fn what_a_finished_navigation_means() {
+        assert_eq!(loaded(200, false), Some(Loaded::Page));
+        assert_eq!(loaded(404, false), Some(Loaded::Page));
+        assert_eq!(
+            loaded(503, false),
+            Some(Loaded::Failed(Failure::Server(503)))
+        );
+        assert_eq!(loaded(0, true), Some(Loaded::Failed(Failure::Unreachable)));
+        // Stopped by the next navigation.
+        assert_eq!(loaded(0, false), None);
+        assert!(roblox_page("https://www.roblox.com/CreateAccount"));
+        assert!(!roblox_page("https://accounts.google.com/"));
+        assert!(!roblox_page("https://evilroblox.com/"));
+    }
+
+    #[test]
+    fn a_failed_page_is_loaded_again_a_few_times_then_the_person_is_asked() {
+        let failed = Loaded::Failed(Failure::Server(503));
+        let mut now = Instant::now();
+        let mut reloads = Reloads::default();
+        assert_eq!(reloads.trouble(), None);
+        for wait in RELOAD_AFTER {
+            reloads.loaded(now, failed);
+            assert!(!reloads.trouble().unwrap().given_up);
+            assert!(!reloads.take_due(now));
+            now += wait;
+            assert!(reloads.take_due(now));
+            // Once each.
+            assert!(!reloads.take_due(now));
+        }
+        reloads.loaded(now, failed);
+        assert!(reloads.trouble().unwrap().given_up);
+        assert!(!reloads.take_due(now + Duration::from_secs(3600)));
+        // Try again: the failure stays until the page loads, and a new failure is
+        // retried by itself again.
+        reloads.again();
+        assert!(!reloads.trouble().unwrap().given_up);
+        reloads.loaded(now, failed);
+        assert!(reloads.take_due(now + RELOAD_AFTER[0]));
+        // Loaded: all forgotten.
+        reloads.loaded(now, Loaded::Page);
+        assert_eq!(reloads.trouble(), None);
+        assert_eq!(reloads.done, 0);
     }
 
     #[test]

@@ -18,8 +18,14 @@ pub(crate) enum Act {
     /// Asks, then stops it.
     Stop(String),
     Resolution(String, nim_core::view::Resolution),
+    /// The dialog that takes a custom screen size.
+    CustomSize(String),
     /// Set up Roblox again; `true` from a menu, which always asks.
     RetrySetup(String, bool),
+    /// Install Roblox with Corestrap instead, after the instance's installer failed.
+    UseCorestrap(String),
+    /// Leave Roblox out, after its installer failed.
+    SkipSetup(String),
     /// Join the saved server `server` (its link) in the instance.
     Join {
         name: String,
@@ -105,6 +111,20 @@ impl Manager {
         });
         self.instance_filter = filter;
         ui.add_space(theme::SPACE_2);
+        let mut chosen = None;
+        for instance in &self.instances {
+            if instance
+                .roblox
+                .as_ref()
+                .is_some_and(|r| matches!(r.setup, SetupState::InstallerFailed { .. }))
+            {
+                chosen = installer_warning(ui, instance, busy).or(chosen);
+                ui.add_space(theme::SPACE_2);
+            }
+        }
+        if let Some(act) = chosen {
+            self.act_on(ui.ctx(), act);
+        }
         if self.live.list {
             self.show_only(Vec::new());
             ui.add_space(theme::SPACE_1);
@@ -477,7 +497,7 @@ impl Manager {
                 ui,
                 Icon::Warning,
                 "Can't reach the Nexus Instance Manager service",
-                &format!("{e}\nThis keeps trying. Setup can install, start or repair the service."),
+                e,
                 |ui| {
                     open_setup = kit::button(ui, Kind::Primary, None, "Open setup").clicked();
                 },
@@ -487,19 +507,13 @@ impl Manager {
             }
             return;
         }
-        kit::empty_state(
-            ui,
-            Icon::Overview,
-            "Add your first instance",
-            "Each one is a Windows session with its own Roblox account.",
-            |ui| {
-                add = kit::button_enabled(ui, can, Kind::Primary, Some(Icon::Plus), "Add instance")
-                    .clicked();
-                ui.add_space(theme::SPACE_1);
-                several = kit::button_enabled(ui, can, Kind::Ghost, None, "Set up several at once")
-                    .clicked();
-            },
-        );
+        kit::empty_state(ui, Icon::Overview, "Add your first instance", "", |ui| {
+            add = kit::button_enabled(ui, can, Kind::Primary, Some(Icon::Plus), "Add instance")
+                .clicked();
+            ui.add_space(theme::SPACE_1);
+            several =
+                kit::button_enabled(ui, can, Kind::Ghost, None, "Set up several at once").clicked();
+        });
         if add {
             self.add_window = Some(add::AddWindow::open(ui.ctx()));
         }
@@ -636,6 +650,12 @@ impl Manager {
                     {
                         act = Some(Act::Resolution(name.clone(), resolution));
                     }
+                }
+                if ui
+                    .selectable_label(!shown.is_standard(), crate::resolution::CUSTOM)
+                    .clicked()
+                {
+                    act = Some(Act::CustomSize(name.clone()));
                 }
             });
         });
@@ -789,7 +809,34 @@ impl Manager {
             Act::Resolution(name, resolution) => {
                 self.change_resolution(ctx, name, resolution);
             }
+            Act::CustomSize(name) => {
+                if let Some(instance) = self.instances.iter().find(|i| i.name == name) {
+                    let current = self.wanted_resolution(instance);
+                    self.custom_size = Some(crate::resolution::CustomSize::open(name, current));
+                }
+            }
             Act::RetrySetup(name, always) => self.retry_setup(ctx, name, always),
+            Act::UseCorestrap(name) => self.perform(
+                ctx,
+                crate::confirm::Action::Operation {
+                    label: format!("Setting up Roblox with Corestrap in {name}"),
+                    requests: vec![Request::RetrySetup {
+                        name,
+                        launcher: Some(nim_core::roblox::CORESTRAP.to_owned()),
+                    }],
+                    open_after: None,
+                    forget: None,
+                },
+            ),
+            Act::SkipSetup(name) => self.perform(
+                ctx,
+                crate::confirm::Action::Operation {
+                    label: format!("Leaving Roblox out of {name}"),
+                    requests: vec![Request::SkipSetup { name }],
+                    open_after: None,
+                    forget: None,
+                },
+            ),
             Act::Join { name, server, link } => {
                 // Opens Roblox in the instance's own session (no new session),
                 // and the instance too, to play there.
@@ -1145,9 +1192,48 @@ fn table_columns(room: f32) -> (Vec<f32>, &'static [&'static str]) {
 pub(crate) fn setup_again(setup: &SetupState) -> Option<&'static str> {
     match setup {
         SetupState::NoTemplate => Some("Set up again"),
-        SetupState::Failed { .. } => Some("Retry"),
+        SetupState::Failed { .. } | SetupState::InstallerFailed { .. } => Some("Retry"),
+        SetupState::Skipped => Some("Install Roblox"),
         _ => None,
     }
+}
+
+/// The warning for an instance whose Roblox installer crashed or failed, with what the
+/// person can do about it. `None` when that is not so, or nothing was clicked.
+pub(crate) fn installer_warning(ui: &mut Ui, instance: &InstanceStatus, busy: bool) -> Option<Act> {
+    let SetupState::InstallerFailed { error, corestrap } = &instance.roblox.as_ref()?.setup else {
+        return None;
+    };
+    let name = &instance.name;
+    let mut act = None;
+    let title = format!("Roblox could not be installed in {name}");
+    kit::callout(ui, Tone::Warning, &title, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{}.", kit::capitalise(error))).color(theme::TEXT_BODY),
+            )
+            .wrap(),
+        );
+        ui.add_space(theme::SPACE_1);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if kit::button_enabled(ui, !busy, Kind::Primary, Some(Icon::Refresh), "Try again")
+                .clicked()
+            {
+                act = Some(Act::RetrySetup(name.clone(), false));
+            }
+            if *corestrap
+                && kit::button_enabled(ui, !busy, Kind::Secondary, None, "Use Corestrap instead")
+                    .clicked()
+            {
+                act = Some(Act::UseCorestrap(name.clone()));
+            }
+            if kit::button_enabled(ui, !busy, Kind::Ghost, None, "Skip install").clicked() {
+                act = Some(Act::SkipSetup(name.clone()));
+            }
+        });
+    });
+    act
 }
 
 /// How far the instance's Roblox is, with Retry or Set up again where the setup

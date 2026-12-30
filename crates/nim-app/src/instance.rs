@@ -143,10 +143,7 @@ impl Manager {
         let radius = CornerRadius::same(theme::RADIUS_LG);
         // Instead of a picture that will not come: why, and what to do.
         let nothing = match &instance.link {
-            _ if !instance.running => Some((
-                "Not running",
-                "Its live picture shows here once it is started.",
-            )),
+            _ if !instance.running => Some(("Not running", "")),
             LinkStatus::Held { .. } if !self.has_preview(&instance.name) => {
                 Some(("Disconnected", status::HELD_HINT))
             }
@@ -436,9 +433,7 @@ impl Manager {
 
         panel(ui, "Roblox", &mut |ui| {
             let Some(roblox) = &instance.roblox else {
-                ui.label(kit::muted(
-                    "This instance was made without a Roblox account.",
-                ));
+                ui.label(kit::muted("No Roblox account"));
                 return;
             };
             let user = roblox.user.as_ref().map(|u| u.label());
@@ -460,14 +455,15 @@ impl Manager {
                     response.on_hover_text(why);
                 }
             });
-            if user.is_none() {
-                ui.add(egui::Label::new(kit::muted(status::NO_ACCOUNT_HINT).size(12.5)).wrap());
-            }
             if let SetupState::Failed { error } = &roblox.setup {
                 ui.add(
                     egui::Label::new(RichText::new(error).size(12.5).color(theme::TEXT_BODY))
                         .wrap(),
                 );
+            }
+            if matches!(roblox.setup, SetupState::InstallerFailed { .. }) {
+                act = crate::fleet::installer_warning(ui, instance, busy).or(act.take());
+                return;
             }
             let again = crate::fleet::setup_again(&roblox.setup);
             if again.is_none() && user.is_none() {
@@ -539,6 +535,12 @@ impl Manager {
                     .show_ui(ui, |ui| {
                         for resolution in RESOLUTIONS {
                             ui.selectable_value(&mut chosen, resolution, resolution.label());
+                        }
+                        if ui
+                            .selectable_label(!shown.is_standard(), crate::resolution::CUSTOM)
+                            .clicked()
+                        {
+                            act = Some(Act::CustomSize(name.clone()));
                         }
                     });
             });

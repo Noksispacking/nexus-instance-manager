@@ -312,6 +312,15 @@ pub fn sessions_running(names: &[&str]) -> windows::core::Result<Vec<u32>> {
     Ok(sessions)
 }
 
+/// Whether process `pid` runs, also one this user may not open.
+///
+/// # Errors
+///
+/// When Windows cannot list the processes.
+pub fn is_running(pid: u32) -> windows::core::Result<bool> {
+    Ok(process_list()?.iter().any(|entry| entry.pid == pid))
+}
+
 struct Entry {
     pid: u32,
     parent: u32,

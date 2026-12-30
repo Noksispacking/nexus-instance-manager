@@ -114,6 +114,11 @@ fn remove_account(platform: &dyn Platform, account: &str) -> Result<(), BoxError
     crate::instances::sign_out(platform, account)?;
     platform.revoke_rights(account)?;
     platform.forget_profile(&sid);
+    // Only an entry in a list, which means nothing once the account is gone: it does not
+    // stop the removal.
+    if let Err(e) = platform.forget_remote_desktop(&sid) {
+        tracing::warn!("Remote Desktop access not taken back: {e}");
+    }
     // Deleting the account also takes it out of its groups.
     platform.delete_account(account)?;
     let _ = platform.show_on_sign_in(account);
@@ -136,6 +141,7 @@ mod tests {
             roblox_user: None,
             roblox_installed: false,
             roblox_signed_in: false,
+            roblox_skipped: false,
             roblox_sign_in: false,
             windows_tuned: 0,
             roblox_tuned: 0,

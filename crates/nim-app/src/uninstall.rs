@@ -300,9 +300,7 @@ impl Wizard {
                             close();
                         }
                     }
-                    Page::Remove => {
-                        ui.label(kit::muted("This can take a few minutes."));
-                    }
+                    Page::Remove => {}
                     Page::Done => {
                         if kit::button(ui, Kind::Primary, None, "Close").clicked() {
                             close();
@@ -336,7 +334,7 @@ impl Wizard {
         heading(
             ui,
             "What should be removed?",
-            "The programs always go. What you keep comes back when you install them again.",
+            "The programs are always removed.",
         );
         if let Some(Err(e)) = &self.plan {
             kit::callout(ui, Tone::Danger, "The uninstaller can't start", |ui| {
@@ -441,7 +439,7 @@ impl Wizard {
     // -----------------------------------------------------------------------
 
     fn review(&self, ui: &mut egui::Ui) {
-        heading(ui, "Ready to uninstall", "Nothing has been changed yet.");
+        heading(ui, "Ready to uninstall", "");
         let options = self.options;
         let instances = self.instances().unwrap_or_default();
         let drops = if self.instances().is_some_and(<[String]>::is_empty) {
@@ -584,7 +582,7 @@ impl Wizard {
                 notes(ui, &outcome.notes);
             }
             Some(End::Failed(e)) => {
-                heading(ui, "Nothing was removed", "The uninstall could not begin.");
+                heading(ui, "Nothing was removed", "");
                 problems(ui, Tone::Danger, "What went wrong", std::slice::from_ref(e));
             }
             Some(End::Lost) | None => {
@@ -603,11 +601,7 @@ impl Wizard {
     }
 
     fn removed(&self, ui: &mut egui::Ui, outcome: &Outcome) {
-        heading(
-            ui,
-            "Nexus Instance Manager is removed",
-            "You can close this window.",
-        );
+        heading(ui, "Nexus Instance Manager is removed", "");
         if !outcome.left.is_empty() {
             problems(
                 ui,
@@ -653,7 +647,9 @@ fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
             .font(theme::semibold(16.0))
             .color(theme::TEXT),
     );
-    ui.add(egui::Label::new(kit::muted(subtitle)).wrap());
+    if !subtitle.is_empty() {
+        ui.add(egui::Label::new(kit::muted(subtitle)).wrap());
+    }
     ui.add_space(theme::SPACE_3);
 }
 

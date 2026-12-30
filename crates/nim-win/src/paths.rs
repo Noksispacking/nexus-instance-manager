@@ -72,6 +72,15 @@ pub const INSTALLED_PROGRAMS: [&str; 4] = [
 /// The installed manager.
 pub const MANAGER_EXE: &str = "nexus-instance-manager.exe";
 
+/// The manager's copy that shows an update (nim-app's `update_window.rs`), which the
+/// installer puts into [`install_dir`] for that long. Another name: the installer ends
+/// every `MANAGER_EXE`.
+pub const UPDATE_WINDOW_EXE: &str = "nexus-update.exe";
+
+/// Where the installer writes how far an update is, under `HKEY_LOCAL_MACHINE`:
+/// `ProgressKey` in installer/nexus-instance-manager.iss.
+pub const UPDATE_PROGRESS_KEY: &str = r"SOFTWARE\NexusInstanceManager\Update";
+
 /// `new` in `folder`, or `old` there when only that exists: an installation from
 /// before the programs were renamed.
 pub fn renamed_program(folder: &std::path::Path, new: &str, old: &str) -> PathBuf {

@@ -1,6 +1,6 @@
 //! Local Windows accounts for instances.
 
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NONE_MAPPED};
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_3, NERR_Success, NERR_UserExists, NERR_UserNotFound, NetApiBufferFree,
     NetLocalGroupAddMembers, NetUserAdd, NetUserChangePassword, NetUserDel, NetUserGetInfo,
@@ -8,7 +8,8 @@ use windows::Win32::NetworkManagement::NetManagement::{
     USER_INFO_1, USER_INFO_1003, USER_INFO_1008, USER_PRIV_USER,
 };
 use windows::Win32::Security::{
-    CreateWellKnownSid, LookupAccountSidW, PSID, SID_NAME_USE, WinBuiltinRemoteDesktopUsersSid,
+    CreateWellKnownSid, LookupAccountSidW, PSID, SID_NAME_USE, WELL_KNOWN_SID_TYPE,
+    WinBuiltinRemoteDesktopUsersSid,
 };
 use windows::Win32::UI::Shell::DeleteProfileW;
 use windows::core::{PCWSTR, PWSTR};
@@ -200,14 +201,31 @@ fn set_flags(name: &str, flags: USER_ACCOUNT_FLAGS) -> Result<(), AccountError> 
     }
 }
 
+/// Whether an account could be added to a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// It is in the group now.
+    Member,
+    /// This edition of Windows does not have the group.
+    NoGroup,
+}
+
 /// Adds the account to the built-in Remote Desktop Users group, whatever its
-/// localised name.
+/// localised name. Windows Home does not have it.
 ///
 /// # Errors
 ///
-/// When the group's name cannot be looked up or Windows refuses the membership.
-pub fn allow_remote_desktop(name: &str) -> Result<(), AccountError> {
-    let group = wide(&remote_desktop_users_group()?);
+/// When the group's name cannot be looked up, for any reason but that there is no such
+/// group, or Windows refuses the membership.
+pub fn join_remote_desktop_users(name: &str) -> Result<Membership, AccountError> {
+    join(name, WinBuiltinRemoteDesktopUsersSid)
+}
+
+fn join(name: &str, group: WELL_KNOWN_SID_TYPE) -> Result<Membership, AccountError> {
+    let Some(group) = group_name(group)? else {
+        return Ok(Membership::NoGroup);
+    };
+    let group = wide(&group);
     let mut member = wide(name);
     let info = LOCALGROUP_MEMBERS_INFO_3 {
         lgrmi3_domainandname: PWSTR(member.as_mut_ptr()),
@@ -222,7 +240,7 @@ pub fn allow_remote_desktop(name: &str) -> Result<(), AccountError> {
         )
     };
     match status {
-        SUCCESS | ERROR_MEMBER_IN_ALIAS => Ok(()),
+        SUCCESS | ERROR_MEMBER_IN_ALIAS => Ok(Membership::Member),
         code => Err(AccountError::Failed {
             call: "NetLocalGroupAddMembers",
             code,
@@ -288,12 +306,13 @@ pub fn delete_profile(sid: &str) -> windows::core::Result<()> {
     }
 }
 
-fn remote_desktop_users_group() -> windows::core::Result<String> {
+/// The name a built-in group has on this PC; `None` when this PC does not have it.
+fn group_name(group: WELL_KNOWN_SID_TYPE) -> windows::core::Result<Option<String>> {
     let mut sid = vec![0u8; 68];
     let mut sid_len = sid.len() as u32;
     unsafe {
         CreateWellKnownSid(
-            WinBuiltinRemoteDesktopUsersSid,
+            group,
             None,
             Some(PSID(sid.as_mut_ptr().cast())),
             &mut sid_len,
@@ -304,7 +323,7 @@ fn remote_desktop_users_group() -> windows::core::Result<String> {
     let mut name_len = name.len() as u32;
     let mut domain_len = domain.len() as u32;
     let mut kind = SID_NAME_USE::default();
-    unsafe {
+    let found = unsafe {
         LookupAccountSidW(
             PCWSTR::null(),
             PSID(sid.as_mut_ptr().cast()),
@@ -313,14 +332,52 @@ fn remote_desktop_users_group() -> windows::core::Result<String> {
             Some(PWSTR(domain.as_mut_ptr())),
             &mut domain_len,
             &mut kind,
-        )?;
+        )
+    };
+    match found {
+        Ok(()) => Ok(Some(String::from_utf16_lossy(&name[..name_len as usize]))),
+        Err(e) if e.code() == ERROR_NONE_MAPPED.to_hresult() => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(String::from_utf16_lossy(&name[..name_len as usize]))
+}
+
+/// A real Windows account for tests, deleted when dropped.
+#[cfg(test)]
+pub(crate) mod test_account {
+    pub(crate) struct Account(pub(crate) &'static str);
+
+    impl Account {
+        pub(crate) fn new(name: &'static str) -> Self {
+            let _ = super::delete(name);
+            super::create(name, "First-pass-1!", "NIM test").unwrap();
+            Self(name)
+        }
+    }
+
+    impl Drop for Account {
+        fn drop(&mut self) {
+            let _ = super::delete(self.0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Security::{WinBuiltinAccountOperatorsSid, WinBuiltinUsersSid};
+
+    /// Account Operators exists on domain controllers only, so looking it up fails here
+    /// as Remote Desktop Users does on Windows Home: 0x80070534, "No mapping between
+    /// account names and security IDs was done". That stopped every add there.
+    #[test]
+    fn a_built_in_group_this_windows_lacks_is_no_error() {
+        assert_eq!(group_name(WinBuiltinAccountOperatorsSid).unwrap(), None);
+        assert_eq!(
+            join("nobody", WinBuiltinAccountOperatorsSid).unwrap(),
+            Membership::NoGroup
+        );
+        assert!(group_name(WinBuiltinUsersSid).unwrap().is_some());
+    }
 
     /// Makes and deletes a real account, so it needs an elevated prompt:
     /// `cargo test -p nim-win real_account -- --ignored`.

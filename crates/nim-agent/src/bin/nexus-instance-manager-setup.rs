@@ -1,10 +1,10 @@
 //! `nexus-instance-manager-setup`: runs once in a new instance's session, as its account, started
 //! by the service. Writes Roblox's saved sign-in (`RobloxCookies.dat`, sealed with
 //! this account's DPAPI key, which is why it runs here), then runs the launcher's
-//! installer, then writes Roblox's and the launcher's settings files (frame rate
+//! installer, closes the Roblox that installer opened, then writes Roblox's and the launcher's settings files (frame rate
 //! cap, graphics quality, FastFlags; see `nim_core::tuning`), and tells the
 //! service on the pipe named by `--pipe` how it went. No window, no console; it
-//! never starts or touches Roblox itself.
+//! never starts Roblox, nor closes one the person opened.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -42,11 +42,20 @@ mod setup {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use nim_core::protocol::{read_message, write_message};
     use nim_core::roblox::{
-        CookieOuter, FromSetup, INSTALL_TIMEOUT_SECS, Install, ROBLOX_OPEN, SetupJob, SignInFile,
+        COOKIE_MARK, CookieOuter, FromSetup, INSTALL_TIMEOUT_SECS, Install, ROBLOX_OPEN, SetupJob,
+        SignInFile,
     };
     use nim_core::tuning::{FlagsFolder, RobloxFiles, merge_json, patch_basic_settings};
     use nim_win::pipe::{self, PipeStream};
+    use nim_win::process::Family;
     use nim_win::secrets;
+    use zeroize::Zeroizing;
+
+    const PLAYER: &str = "RobloxPlayerBeta.exe";
+    /// How long after the installer Roblox may still open.
+    const OPENS_WITHIN: Duration = Duration::from_secs(15);
+    /// How long it is watched for once closed: it may start itself again.
+    const STAYS_CLOSED: Duration = Duration::from_secs(3);
 
     pub fn run(name: &str) -> io::Result<()> {
         let mut pipe = connect(name)?;
@@ -54,32 +63,94 @@ mod setup {
         let outcome = work(&mut pipe, job);
         let reply = match outcome {
             Ok(()) => FromSetup::Done,
-            Err(error) => FromSetup::Failed { error },
+            Err(Failure::Installer(code)) => FromSetup::InstallerFailed { code },
+            Err(Failure::Other(error)) => FromSetup::Failed { error },
         };
         write_message(&mut pipe, &reply)
     }
 
-    fn work(pipe: &mut PipeStream, job: SetupJob) -> Result<(), String> {
+    /// Why the work stopped.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Failure {
+        /// The installer did not succeed: its exit code, or `None` when it never ended.
+        Installer(Option<u32>),
+        Other(String),
+    }
+
+    impl From<String> for Failure {
+        fn from(error: String) -> Self {
+            Self::Other(error)
+        }
+    }
+
+    fn work(pipe: &mut PipeStream, job: SetupJob) -> Result<(), Failure> {
         // First, so Roblox finds itself signed in when the launcher starts it.
         if let Some(sign_in) = &job.sign_in {
             tell(pipe, "writing Roblox's saved sign-in");
             write_sign_in_at(&cookies_path()?, sign_in)?;
         }
-        drop(job.sign_in);
         if let Some(install) = &job.install {
+            // Everything the installer starts belongs to it.
+            let family = Family::of_this_process();
             tell(pipe, &format!("running {}", install.installer));
             run_installer(install)?;
             tell(pipe, "installer finished; checking what it installed");
             check_installed(&install.installed)?;
+            match family {
+                Ok(family) => {
+                    // Corestrap is told not to open it.
+                    let opens = if install.args.iter().any(|a| a == "-nolaunch") {
+                        Duration::ZERO
+                    } else {
+                        OPENS_WITHIN
+                    };
+                    let closed =
+                        close_opened(opens, STAYS_CLOSED, || family.end(PLAYER).unwrap_or(0));
+                    tell(
+                        pipe,
+                        if closed {
+                            "closed the Roblox the installer opened"
+                        } else {
+                            "the installer opened no Roblox to close"
+                        },
+                    );
+                }
+                Err(e) => tell(pipe, &format!("cannot tell what the installer opens: {e}")),
+            }
+            if let Some(sign_in) = &job.sign_in {
+                let path = cookies_path()?;
+                if !holds_sign_in(&path, sign_in) {
+                    tell(pipe, "Roblox dropped its saved sign-in; writing it again");
+                    write_sign_in_at(&path, sign_in)?;
+                }
+            }
         }
+        drop(job.sign_in);
         if let Some(files) = &job.tune {
             tell(pipe, "writing Roblox's settings");
             if roblox_running() {
-                return Err(ROBLOX_OPEN.into());
+                return Err(ROBLOX_OPEN.to_owned().into());
             }
             tune_in(&local_app_data()?, files)?;
         }
         Ok(())
+    }
+
+    /// Closes the Roblox an installer opens as it finishes, which would sit there on
+    /// its sign-in page: `end` ends what there is of it and says how many. Waits up to
+    /// `opens` for one, then until none came back for `stays`. Whether there was one.
+    fn close_opened(opens: Duration, stays: Duration, mut end: impl FnMut() -> usize) -> bool {
+        let mut closed = false;
+        let mut until = Instant::now() + opens;
+        loop {
+            if end() > 0 {
+                closed = true;
+                until = Instant::now() + stays;
+            } else if Instant::now() >= until {
+                return closed;
+            }
+            thread::sleep(Duration::from_millis(100).min(stays));
+        }
     }
 
     fn local_app_data() -> Result<PathBuf, String> {
@@ -221,6 +292,23 @@ mod setup {
         fs::write(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
         fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))?;
         // Check it opens again as this account.
+        if open_sign_in(path, sign_in)?.as_slice() != plain {
+            return Err("the saved sign-in read back differently".into());
+        }
+        Ok(())
+    }
+
+    /// Whether `path` still holds a sign-in. Roblox may have added to it, so any does.
+    fn holds_sign_in(path: &Path, sign_in: &SignInFile) -> bool {
+        open_sign_in(path, sign_in).is_ok_and(|plain| {
+            plain
+                .windows(COOKIE_MARK.len())
+                .any(|part| part == COOKIE_MARK.as_bytes())
+        })
+    }
+
+    /// What `path`, laid out as `sign_in`, holds for this account.
+    fn open_sign_in(path: &Path, sign_in: &SignInFile) -> Result<Zeroizing<Vec<u8>>, String> {
         let written = fs::read(path).map_err(|e| e.to_string())?;
         let sealed = match &sign_in.outer {
             CookieOuter::Json { field, .. } => {
@@ -233,14 +321,10 @@ mod setup {
             }
             CookieOuter::Raw(_) => written,
         };
-        let opened = secrets::unprotect(&sealed).map_err(|e| format!("reading it back: {e}"))?;
-        if opened.as_slice() != plain {
-            return Err("the saved sign-in read back differently".into());
-        }
-        Ok(())
+        secrets::unprotect(&sealed).map_err(|e| format!("reading it back: {e}"))
     }
 
-    fn run_installer(install: &Install) -> Result<(), String> {
+    fn run_installer(install: &Install) -> Result<(), Failure> {
         let mut child = Command::new(&install.installer)
             .args(&install.args)
             .spawn()
@@ -250,14 +334,11 @@ mod setup {
             match child.try_wait().map_err(|e| e.to_string())? {
                 Some(status) if status.success() => return Ok(()),
                 Some(status) => {
-                    return Err(format!("the installer ended with {status}"));
+                    return Err(Failure::Installer(status.code().map(|code| code as u32)));
                 }
                 None if Instant::now() > deadline => {
                     let _ = child.kill();
-                    return Err(format!(
-                        "the installer was still running after {} minutes",
-                        INSTALL_TIMEOUT_SECS / 60
-                    ));
+                    return Err(Failure::Installer(None));
                 }
                 None => thread::sleep(Duration::from_millis(500)),
             }
@@ -328,7 +409,7 @@ mod setup {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use nim_core::roblox::{COOKIE_MARK, RawMarker, Secret};
+        use nim_core::roblox::{RawMarker, Secret};
         use nim_core::tuning::BasicSetting;
         use std::collections::BTreeMap;
 
@@ -356,6 +437,46 @@ mod setup {
         fn touch(path: &Path) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"x").unwrap();
+        }
+
+        /// Not a test: the program `an_installer_that_crashes` runs. It ends as
+        /// Roblox's installer did on people's PCs, with a real 0xC0000409.
+        #[test]
+        #[ignore = "ends the test program: run by an_installer_that_crashes_is_reported"]
+        fn crash_like_robloxs_installer() {
+            // Only when it is run alone, on purpose.
+            if std::env::args().any(|a| a == "setup::tests::crash_like_robloxs_installer") {
+                std::process::abort();
+            }
+        }
+
+        #[test]
+        fn an_installer_that_crashes_is_reported() {
+            let install = Install {
+                installer: std::env::current_exe().unwrap().display().to_string(),
+                args: [
+                    "--ignored",
+                    "--exact",
+                    "setup::tests::crash_like_robloxs_installer",
+                ]
+                .map(String::from)
+                .to_vec(),
+                installed: Vec::new(),
+            };
+            assert_eq!(
+                run_installer(&install),
+                Err(Failure::Installer(Some(0xC000_0409)))
+            );
+        }
+
+        #[test]
+        fn an_installer_that_fails_gives_its_exit_code() {
+            let install = Install {
+                installer: "cmd.exe".into(),
+                args: ["/c", "exit 3"].map(String::from).to_vec(),
+                installed: Vec::new(),
+            };
+            assert_eq!(run_installer(&install), Err(Failure::Installer(Some(3))));
         }
 
         #[test]
@@ -407,6 +528,33 @@ mod setup {
             let opened = secrets::unprotect(&sealed).unwrap();
             assert_eq!(opened.as_slice(), file.inner.expose().as_bytes());
             assert!(!path.with_extension("dat.nim-tmp").exists());
+        }
+
+        #[test]
+        fn a_sign_in_roblox_dropped_is_noticed() {
+            let folder = Folder::new("dropped");
+            let path = folder.0.join("RobloxCookies.dat");
+            let file = sign_in(CookieOuter::Raw(RawMarker::Raw));
+            assert!(!holds_sign_in(&path, &file), "no file");
+            write_sign_in_at(&path, &file).unwrap();
+            assert!(holds_sign_in(&path, &file));
+            let signed_out = SignInFile {
+                inner: Secret::new("{}".to_owned()),
+                ..file.clone()
+            };
+            write_sign_in_at(&path, &signed_out).unwrap();
+            assert!(!holds_sign_in(&path, &file));
+        }
+
+        #[test]
+        fn roblox_is_closed_when_it_opens_and_when_it_comes_back() {
+            let (opens, stays) = (Duration::from_secs(5), Duration::from_millis(50));
+            // Opens a moment after the installer, and once more after it was closed.
+            let mut looks = [0, 0, 1, 1].into_iter();
+            assert!(close_opened(opens, stays, || looks.next().unwrap_or(0)));
+            assert!(looks.next().is_none());
+            // Never opens.
+            assert!(!close_opened(stays, stays, || 0));
         }
 
         #[test]

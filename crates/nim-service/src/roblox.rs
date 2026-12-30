@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use nim_core::protocol::{read_message, write_message};
 use nim_core::roblox::{
-    COOKIE_NAME, CookieTemplate, FromSetup, Install, LauncherInfo, REFUSED, ROBLOX_OPEN,
-    RobloxUser, Secret, SetupConversation, SetupJob, SetupState, SetupStep, SignInFile, is_cookie,
-    setup_pipe_name,
+    COOKIE_NAME, CORESTRAP, CookieTemplate, FromSetup, Install, LauncherInfo, REFUSED, ROBLOX_OPEN,
+    RobloxUser, Secret, SetupConversation, SetupJob, SetupState, SetupStep, SignInFile,
+    crash_module, installer_error, is_cookie, is_crash, setup_pipe_name,
 };
 use nim_core::security::{DOWNLOADS_FOLDER_SDDL, SECRETS_FOLDER_SDDL, pipe_sddl};
 use nim_core::stop::StopFlag;
@@ -419,7 +419,7 @@ impl Roblox {
     pub fn instance_started(&self, name: &str) {
         let mut states = self.lock();
         match states.get_mut(name) {
-            Some((_, SetupState::Failed { .. })) => {
+            Some((_, SetupState::Failed { .. } | SetupState::InstallerFailed { .. })) => {
                 states.remove(name);
             }
             Some((run, state)) if state.busy() && *run != NO_RUN => *run = ABANDONED,
@@ -778,9 +778,23 @@ pub(crate) struct SetUp {
     /// Whether Roblox's saved sign-in was written.
     pub signed_in: bool,
     /// Whether Roblox was open, so its settings files are still to be written.
-    /// Roblox's installer opens Roblox when it finishes, so this is usual for a
-    /// new instance; the sign-in and the install before it are done.
+    /// The Roblox an installer opens is closed before, so this one is the person's;
+    /// the sign-in and the install before it are done.
     pub roblox_open: bool,
+}
+
+/// Why a setup run failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetUpError {
+    /// The launcher's installer: the person can use another or do without.
+    Installer(String),
+    Other(String),
+}
+
+impl From<String> for SetUpError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
 }
 
 /// Records what run `run` did for `pending` and reports its state. Settings
@@ -791,7 +805,7 @@ pub(crate) fn finish(
     roblox: &Roblox,
     pending: &Pending,
     run: u64,
-    result: Result<SetUp, String>,
+    result: Result<SetUp, SetUpError>,
 ) {
     let name = &pending.name;
     match result {
@@ -820,7 +834,16 @@ pub(crate) fn finish(
                 "Roblox set up"
             );
         }
-        Err(error) => {
+        Err(SetUpError::Installer(error)) => {
+            warn!(
+                instance = name,
+                launcher = pending.launcher,
+                "Roblox's installer failed: {error}"
+            );
+            let corestrap = pending.launcher != CORESTRAP && roblox.launcher(CORESTRAP).is_some();
+            roblox.report(name, run, SetupState::InstallerFailed { error, corestrap });
+        }
+        Err(SetUpError::Other(error)) => {
             warn!(instance = name, "Roblox setup failed: {error}");
             roblox.report(name, run, SetupState::Failed { error });
         }
@@ -828,9 +851,14 @@ pub(crate) fn finish(
 }
 
 /// Downloads what is needed and runs `nexus-instance-manager-setup` in the session.
-fn set_up(roblox: &Roblox, program: &Path, pending: &Pending, run: u64) -> Result<SetUp, String> {
+fn set_up(
+    roblox: &Roblox,
+    program: &Path,
+    pending: &Pending,
+    run: u64,
+) -> Result<SetUp, SetUpError> {
     if !program.is_file() {
-        return Err(format!("{SETUP_PROGRAM} is not next to the service"));
+        return Err(format!("{SETUP_PROGRAM} is not next to the service").into());
     }
     let launcher = roblox
         .launcher(&pending.launcher)
@@ -861,6 +889,7 @@ fn set_up(roblox: &Roblox, program: &Path, pending: &Pending, run: u64) -> Resul
         }
         None => None,
     };
+    let installer = install.as_ref().map(|i| PathBuf::from(&i.installer));
     let signed_in = sign_in.is_some();
     roblox.report(&pending.name, run, SetupState::Installing);
     let tune = pending.tune.as_ref().map(|(files, _)| files.clone());
@@ -877,8 +906,17 @@ fn set_up(roblox: &Roblox, program: &Path, pending: &Pending, run: u64) -> Resul
     // The settings files are the helper's last step: all before them is done.
     let roblox_open = match result {
         Ok(()) => false,
-        Err(error) if error == ROBLOX_OPEN => true,
-        Err(error) => return Err(error),
+        Err(HelperError::Installer(code)) => {
+            let module = code
+                .filter(|&code| is_crash(code))
+                .and_then(|_| find_crash_module(installer.as_deref()?));
+            return Err(SetUpError::Installer(installer_error(
+                code,
+                module.as_deref(),
+            )));
+        }
+        Err(HelperError::Other(error)) if error == ROBLOX_OPEN => true,
+        Err(HelperError::Other(error)) => return Err(error.into()),
     };
     Ok(SetUp {
         signed_in,
@@ -886,11 +924,52 @@ fn set_up(roblox: &Roblox, program: &Path, pending: &Pending, run: u64) -> Resul
     })
 }
 
-fn run_helper(program: &Path, pending: &Pending, run: u64, job: SetupJob) -> Result<(), String> {
+/// The file `installer` crashed in, from Windows' own record of the crash, which it
+/// writes a moment later. `None` when there is none.
+fn find_crash_module(installer: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let program = installer.file_name()?.to_str()?;
+    let query = "*[System[Provider[@Name='Application Error'] and EventID=1000 and \
+                 TimeCreated[timediff(@SystemTime) <= 120000]]]";
+    for _ in 0..5 {
+        thread::sleep(Duration::from_secs(1));
+        let events = std::process::Command::new("wevtutil.exe")
+            .args(["qe", "Application", "/rd:true", "/c:10", "/f:xml"])
+            .arg(format!("/q:{query}"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if let Some(module) = crash_module(&String::from_utf8_lossy(&events.stdout), program) {
+            return Some(module);
+        }
+    }
+    None
+}
+
+/// Why `nexus-instance-manager-setup` did not get through.
+enum HelperError {
+    /// The installer failed, with this exit code.
+    Installer(Option<u32>),
+    Other(String),
+}
+
+impl From<String> for HelperError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+fn run_helper(
+    program: &Path,
+    pending: &Pending,
+    run: u64,
+    job: SetupJob,
+) -> Result<(), HelperError> {
     let pipe_name = setup_pipe_name(&pending.name, run);
     let sid = accounts::sid(&pending.account)
         .ok_or_else(|| format!("no SID for account {}", pending.account))?;
-    let sddl = pipe_sddl(&sid).ok_or("unexpected SID format")?;
+    let sddl = pipe_sddl(&sid).ok_or_else(|| "unexpected SID format".to_owned())?;
     let mut server = PipeServer::new(&pipe_name, &sddl).map_err(|e| format!("setup pipe: {e}"))?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -907,21 +986,23 @@ fn run_helper(program: &Path, pending: &Pending, run: u64, job: SetupJob) -> Res
         Ok(pid) => pid,
         Err(e) => {
             pipe::wake(&pipe_name);
-            return Err(format!("cannot start {SETUP_PROGRAM} in the session: {e}"));
+            return Err(format!("cannot start {SETUP_PROGRAM} in the session: {e}").into());
         }
     };
     let mut stream = match rx.recv_timeout(CONNECT_WITHIN) {
         Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(format!("setup pipe: {e}")),
+        Ok(Err(e)) => return Err(format!("setup pipe: {e}").into()),
         Err(_) => {
             pipe::wake(&pipe_name);
-            return Err(format!(
-                "{SETUP_PROGRAM} did not connect within {CONNECT_WITHIN:?}"
-            ));
+            return Err(
+                format!("{SETUP_PROGRAM} did not connect within {CONNECT_WITHIN:?}").into(),
+            );
         }
     };
     if stream.client_pid() != Some(pid) {
-        return Err("another process connected to the setup pipe".into());
+        return Err("another process connected to the setup pipe"
+            .to_owned()
+            .into());
     }
     info!(
         instance = pending.name,
@@ -939,9 +1020,9 @@ fn run_helper(program: &Path, pending: &Pending, run: u64, job: SetupJob) -> Res
         let step = match read_message::<_, FromSetup>(&mut stream) {
             Ok(message) => conversation.receive(message, std::time::Instant::now()),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(format!("{SETUP_PROGRAM} ended without finishing"));
+                return Err(format!("{SETUP_PROGRAM} ended without finishing").into());
             }
-            Err(e) => return Err(format!("reading from {SETUP_PROGRAM}: {e}")),
+            Err(e) => return Err(format!("reading from {SETUP_PROGRAM}: {e}").into()),
         };
         match step {
             SetupStep::Progress(None) => {}
@@ -955,7 +1036,8 @@ fn run_helper(program: &Path, pending: &Pending, run: u64, job: SetupJob) -> Res
                 );
             }
             SetupStep::Done => return Ok(()),
-            SetupStep::Failed(error) => return Err(error),
+            SetupStep::Failed(error) => return Err(error.into()),
+            SetupStep::InstallerFailed(code) => return Err(HelperError::Installer(code)),
         }
     }
 }

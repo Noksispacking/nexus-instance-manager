@@ -224,7 +224,7 @@ mod imp {
                 let _span = tracing::trace_span!("shrink").entered();
                 // Made at the grid cell's size, which is the largest resolution's
                 // preview, so every instance fills its cell, stretched if its shape
-                // differs (16:10 resolutions). Full HD at 1/2, 1/6 or 1/8 is an
+                // differs (`preview_size` draws unusual ones in shape again). Full HD at 1/2, 1/6 or 1/8 is an
                 // integer factor: block-average that, which is far cheaper than
                 // area averaging.
                 let divisor = view.preview_divisor.max(1);
